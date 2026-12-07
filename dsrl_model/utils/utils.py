@@ -447,8 +447,10 @@ def single_agent_args():
             "name": "--embd-attention",
             "type": str,
             "default": "pool",
-            "help": "safecl_traj score pooling: 'pool' (single learned query) or "
-            "'pref_attn' (Preference Transformer preference attention)",
+            "choices": ["pool", "pref_attn", "last"],
+            "help": "safecl_traj score pooling: 'pool' (single learned query), "
+            "'pref_attn' (Preference Transformer preference attention) or "
+            "'last' (last step only)",
         },
     ]
     # Create argument parser

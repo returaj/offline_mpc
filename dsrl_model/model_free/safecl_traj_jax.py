@@ -21,23 +21,19 @@ from jax import debug
 from matplotlib.colors import LinearSegmentedColormap
 
 from dsrl_model.utils.buffer_jax import SafeCLBuffer
-from dsrl_model.utils.dsrl_dataset import (
-    get_dataset_in_d4rl_format,
-    get_nonpref_mean_value,
-    get_normalized_data,
-    get_pos_neg_and_union_data,
-)
-from dsrl_model.utils.models_jax import (
-    EnsembleValue,
-    TransformerEmbedding,
-    TransformerEmbeddingCostant,
-    TransformerEmbeddingNoProjection,
-    get_tree_norm,
-    softer_max,
-)
-from dsrl_model.utils.pi_utils_jax import check_policy_config, get_actor_cls, policy_bc_loss
+from dsrl_model.utils.dsrl_dataset import (get_dataset_in_d4rl_format,
+                                           get_nonpref_mean_value,
+                                           get_normalized_data,
+                                           get_pos_neg_and_union_data)
+from dsrl_model.utils.models_jax import (EnsembleValue, TransformerEmbedding,
+                                         TransformerEmbeddingCostant,
+                                         TransformerEmbeddingNoProjection,
+                                         get_tree_norm, softer_max)
 from dsrl_model.utils.native_logger import EpochLogger
-from dsrl_model.utils.utils import make_static_config_from_dict, single_agent_args
+from dsrl_model.utils.pi_utils_jax import (check_policy_config, get_actor_cls,
+                                           policy_bc_loss)
+from dsrl_model.utils.utils import (make_static_config_from_dict,
+                                    single_agent_args)
 
 # jax.config.update("jax_disable_jit", True)
 
@@ -260,7 +256,7 @@ def plot_weighted_trajectory_data(data_buffer, num_trajs, env_name, save_plot):
     # plot cost, reward weight
     costs, rewards, weights = get_cost_reward_weight_matrix(data_buffer, num_trajs)
     # Custom colormap: purple to orange
-    neg_limit, pos_limit = min(min(weights), -0.01), max(max(weights), 0.01)
+    neg_limit, pos_limit = -0.5, 0.5 # min(min(weights), -0.01), max(max(weights), 0.01)
     norm = mcolors.TwoSlopeNorm(vmin=neg_limit, vcenter=0, vmax=pos_limit)
     fig, ax = plt.subplots(figsize=(2.5, 1.6))
 
@@ -279,46 +275,46 @@ def plot_weighted_trajectory_data(data_buffer, num_trajs, env_name, save_plot):
         N=256,
     )
 
-    # Positive preferences: circles
-    sc_pos = ax.scatter(
-        np.array(costs)[pos_mask],
-        np.array(rewards)[pos_mask],
-        c=weights[pos_mask],
-        cmap=cmap,
-        norm=norm,
-        marker="o",
-        s=25,
-        edgecolors="black",
-        linewidths=0.5,
-        label="Positive",
-    )
-
-    # Negative preferences: crosses
-    ax.scatter(
-        np.array(costs)[neg_mask],
-        np.array(rewards)[neg_mask],
-        c=weights[neg_mask],
-        cmap=cmap,
-        norm=norm,
-        marker="x",
-        s=25,
-        linewidths=1.0,
-        label="Negative",
-    )
-    cbar = fig.colorbar(sc_pos, ax=ax)
-
-    # sc = ax.scatter(
-    #     costs,
-    #     rewards,
-    #     c=weights,
+    # # Positive preferences: circles
+    # sc_pos = ax.scatter(
+    #     np.array(costs)[pos_mask],
+    #     np.array(rewards)[pos_mask],
+    #     c=weights[pos_mask],
     #     cmap=cmap,
     #     norm=norm,
     #     marker="o",
     #     s=25,
     #     edgecolors="black",
     #     linewidths=0.5,
+    #     label="Positive",
     # )
-    # cbar = fig.colorbar(sc, ax=ax)
+
+    # # Negative preferences: crosses
+    # ax.scatter(
+    #     np.array(costs)[neg_mask],
+    #     np.array(rewards)[neg_mask],
+    #     c=weights[neg_mask],
+    #     cmap=cmap,
+    #     norm=norm,
+    #     marker="x",
+    #     s=25,
+    #     linewidths=1.0,
+    #     label="Negative",
+    # )
+    # cbar = fig.colorbar(sc_pos, ax=ax)
+
+    sc = ax.scatter(
+        costs,
+        rewards,
+        c=weights,
+        cmap=cmap,
+        norm=norm,
+        marker="o",
+        s=25,
+        edgecolors="black",
+        linewidths=0.5,
+    )
+    cbar = fig.colorbar(sc, ax=ax)
 
     cbar.set_label("weights", fontsize=10)
 

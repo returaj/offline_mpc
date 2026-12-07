@@ -473,10 +473,13 @@ class TransformerEmbedding(nnx.Module):
               "pref_attn": Preference Transformer's preference attention layer,
                   w_j = mean_i softmax_j(q_i . k_j / sqrt(d)), with q, k projected
                   from z.
+              "last": no learned pooling, all weight on the last step,
+                  w_j = 1[j == H - 1] (score = last step's similarity).
         """
-        if attention_type not in ("pool", "pref_attn"):
+        if attention_type not in ("pool", "pref_attn", "last"):
             raise ValueError(
-                f"attention_type must be 'pool' or 'pref_attn', got {attention_type}"
+                "attention_type must be 'pool', 'pref_attn' or 'last', "
+                f"got {attention_type}"
             )
         self.horizon = horizon
         self.encoder = nnx.Linear(obs_dim + act_dim, embd_dim, rngs=rngs)
@@ -545,20 +548,31 @@ class TransformerEmbedding(nnx.Module):
             query_mask = second_half.astype(attn.dtype)
             # batch X horizon(key); rows sum to 1
             attn_weights = jnp.einsum("bij,i->bj", attn, query_mask) / query_mask.sum()
-        else:
+        elif self.attention_type == "pool":
             # batch X horizon
             attn_logits = self.attention(z).squeeze(axis=-1)
             attn_logits = attn_logits + (1.0 - second_half) * -1e9
             attn_weights = jax.nn.softmax(attn_logits, axis=-1)
+        elif self.attention_type == "last":
+            # all weight on the last (s, a) pair: under the causal mask it is the
+            # only step whose embedding has seen the whole trajectory
+            batch, horizon, _ = z.shape
+            last_sa_pair = (jnp.arange(horizon) == horizon - 1).astype(z.dtype)
+            # batch X horizon
+            attn_weights = jnp.broadcast_to(last_sa_pair, (batch, horizon))
+        else:
+            raise ValueError(f"Unknown attention_type: {self.attention_type}")
         return attn_weights
 
     def get_score(self, x, ztarget, normalize_z=True, training=True):
         # batch X horizon X embd_dim
-        z = self.z(x, normalize_z, training)
+        # raw (unnormalized) hidden states feed the pooling weights
+        raw_z = self.z(x, normalize_z=False, training=training)
+        z = l2_normalize(raw_z, axis=-1) if normalize_z else raw_z
         # batch X horizon
         traj_score = jnp.einsum("ijk,ijk->ij", z, ztarget)
         # batch X horizon
-        attn_weights = self.get_pool_weights(z)
+        attn_weights = self.get_pool_weights(raw_z)
         # batch
         score = jnp.einsum("ij,ij->i", attn_weights, traj_score)
         return score
@@ -599,8 +613,12 @@ class TransformerEmbeddingNoProjection(TransformerEmbedding):
     def get_score(self, x, ztarget, normalize_z=True, training=True):
         del ztarget
         # batch X horizon X embd_dim
-        z = self.z(x, normalize_z, training)
-        z = z[:, -1, :]
+        raw_z = self.z(x, normalize_z=False, training=training)
+        z = l2_normalize(raw_z, axis=-1) if normalize_z else raw_z
+        # batch X horizon
+        attn_weights = self.get_pool_weights(raw_z)
+        # batch x embd_dim
+        z = jnp.einsum("ijk,ij->ik", z, attn_weights)
         # batch
         score = nnx.tanh(self.pre_score(z).squeeze(axis=-1))
         return score
