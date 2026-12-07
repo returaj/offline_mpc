@@ -523,15 +523,37 @@ def embedding_grad_aux_fun(
         pos_mean_score = pos_scale * jnp.mean(pos_score)
 
         neg_score = embedding_model.get_score(target_neg, target_neg_z)
-        neg_mean_loss = jnp.mean(range_loss(neg_score, target_neg_score, neg_scale))
+        neg_loss = range_loss(neg_score, target_neg_score, neg_scale)
+        if config.embd_hard_neg_gamma > 0.0:
+            # hard negatives: segments scored close to preferred get more weight;
+            # weights are constants (no gradient) with mean 1 over the batch
+            hardness = jnp.clip((1.0 + jax.lax.stop_gradient(neg_score)) / 2.0, 0.0, 1.0)
+            neg_w = (hardness + EPS) ** config.embd_hard_neg_gamma
+            neg_w = neg_w / (jnp.mean(neg_w) + EPS)
+            neg_loss = neg_w * neg_loss
+        neg_mean_loss = jnp.mean(neg_loss)
         neg_mean_score = neg_scale * jnp.mean(neg_score)
 
         union_score = embedding_model.get_score(target_union, target_union_z)
         union_loss = range_loss(union_score, target_union_score, union_scale)
         union_sink_count = jnp.clip(union_sink_mask.sum(), min=1.0)
-        union_mean_loss = (
-            jnp.einsum("i,i->", union_sink_mask, union_loss) / union_sink_count
-        )
+        if config.embd_union_balance:
+            # mean over each sink separately, then over the sinks present
+            pos_sink = (target_union_score > 0).astype(dtype)
+            neg_sink = (target_union_score < 0).astype(dtype)
+            pos_count, neg_count = pos_sink.sum(), neg_sink.sum()
+            pos_sink_loss = jnp.einsum("i,i->", pos_sink, union_loss) / jnp.clip(
+                pos_count, min=1.0
+            )
+            neg_sink_loss = jnp.einsum("i,i->", neg_sink, union_loss) / jnp.clip(
+                neg_count, min=1.0
+            )
+            num_sinks = jnp.clip((pos_count > 0) * 1.0 + (neg_count > 0) * 1.0, min=1.0)
+            union_mean_loss = (pos_sink_loss + neg_sink_loss) / num_sinks
+        else:
+            union_mean_loss = (
+                jnp.einsum("i,i->", union_sink_mask, union_loss) / union_sink_count
+            )
         union_mean_score = (
             jnp.einsum("i,i->", union_sink_mask, union_score) / union_sink_count
         )
@@ -874,6 +896,9 @@ def main(args, cfg_env=None):
     config["embd_lr_schedule"] = args.embd_lr_schedule
     config["embd_input_ln"] = args.embd_input_ln
     config["embd_attention"] = args.embd_attention
+    config["embd_union_balance"] = args.embd_union_balance
+    config["embd_hard_neg_gamma"] = args.embd_hard_neg_gamma
+    assert config["embd_hard_neg_gamma"] >= 0.0, config["embd_hard_neg_gamma"]
     check_policy_config(config["pi_actor"], config["pi_loss"])
     assert config["pi_lr_schedule"] in ("constant", "cosine"), config["pi_lr_schedule"]
     assert config["embd_lr_schedule"] in ("constant", "warmup"), config[

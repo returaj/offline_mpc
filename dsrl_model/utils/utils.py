@@ -452,6 +452,22 @@ def single_agent_args():
             "'pref_attn' (Preference Transformer preference attention) or "
             "'last' (last step only)",
         },
+        {
+            "name": "--embd-union-balance",
+            "type": lambda x: bool(strtobool(x)),
+            "default": False,
+            "help": "safecl_traj: average the union embedding loss separately over the "
+            "positive and negative sinks, then mean the two, so the larger sink does "
+            "not dominate the self-training (default: one mean over all sinks)",
+        },
+        {
+            "name": "--embd-hard-neg-gamma",
+            "type": float,
+            "default": 0.0,
+            "help": "safecl_traj: weight each non-preferred segment's embedding loss by "
+            "((1 + score) / 2) ** gamma, normalised to mean 1 over the batch, so "
+            "segments that look preferred get more gradient; 0 disables it",
+        },
     ]
     # Create argument parser
     parser = argparse.ArgumentParser(description="RL Policy")
