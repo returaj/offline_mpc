@@ -88,11 +88,11 @@ SETTINGS = {
         ("osil", "OSIL (LfP+N)"),
         ("ipl", "IPL (LfP+N)"),
         ("dualcoil", "DualCoil"),
-        ("pnu_lfpn", "PNU (LfP+N)"),
+        ("pnu", "PNU (LfP+N)"),
         (PSIL_LFPN, "PSIL (LfP+N)"),
     ],
     "LfP": [
-        ("bc_union_kl", "BC-Comp"),
+        ("bc_union", "BC-Unlabeled"),
         ("iqlearn", "IQLearn"),
         ("ilid_mse_nonorm", "ILID"),
         ("ipl_lfp", "IPL (LfP)"),
