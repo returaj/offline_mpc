@@ -252,6 +252,85 @@ def get_cost_reward_weight_matrix(data_buffer, num_trajs):
     return costs, rewards, weights
 
 
+@functools.partial(jax.jit, static_argnames=["num_trajs"])
+def get_segment_share(data_buffer, num_trajs, threshold):
+    """Per union trajectory: share of its segments in the positive / negative sink.
+
+    union_weight holds one weight per segment start. A segment in the positive
+    sink has weight >= decay_weight, one in the negative sink <= -decay_weight,
+    and one outside both has |weight| = decay_weight * |score| < limit * decay_weight.
+    So threshold = value_limit * decay_weight separates sink segments from the rest.
+    """
+    weights = data_buffer.union_weight
+    priorities = data_buffer.union_priorities
+
+    # valid segment starts (the last `horizon` steps of a trajectory have priority 0)
+    valid = (priorities != 0).astype(weights.dtype)
+    start = (priorities != 0) & jnp.concatenate(
+        [jnp.array([True]), priorities[:-1] == 0]
+    )
+    segment_ids = jnp.cumsum(start) - 1
+
+    n_valid = jax.ops.segment_sum(valid, segment_ids, num_trajs)
+    n_pos = jax.ops.segment_sum(valid * (weights >= threshold), segment_ids, num_trajs)
+    n_neg = jax.ops.segment_sum(valid * (weights <= -threshold), segment_ids, num_trajs)
+
+    n_valid = jnp.clip(n_valid, min=1.0)
+    return n_pos / n_valid, n_neg / n_valid
+
+
+def plot_segment_share(data_buffer, num_trajs, threshold, save_plot):
+    """Diagnostic: is a trajectory's near-zero mean weight a mix of segments in
+    both sinks (mixed) or segments in neither sink (neutral)?
+
+    Saves a 3-panel svg (positive share, negative share, mixing = 2 * min of the
+    two, which is 1 for a half/half trajectory and 0 for a pure one) and a csv
+    with the per-trajectory values next to it.
+    """
+    costs, rewards, weights = get_cost_reward_weight_matrix(data_buffer, num_trajs)
+    pos_share, neg_share = get_segment_share(data_buffer, num_trajs, threshold)
+    costs, rewards, weights = np.array(costs), np.array(rewards), np.array(weights)
+    pos_share, neg_share = np.array(pos_share), np.array(neg_share)
+    mixing = 2.0 * np.minimum(pos_share, neg_share)
+
+    panels = (
+        (pos_share, "Blues", "share of segments\nin positive sink"),
+        (neg_share, "Reds", "share of segments\nin negative sink"),
+        (mixing, "Purples", "mixing\n2 x min(pos, neg)"),
+    )
+    fig, axes = plt.subplots(1, 3, figsize=(8.0, 1.8), sharey=True)
+    for ax, (values, cmap, label) in zip(axes, panels):
+        sc = ax.scatter(
+            costs,
+            rewards,
+            c=values,
+            cmap=cmap,
+            vmin=0.0,
+            vmax=1.0,
+            marker="o",
+            s=18,
+            edgecolors="black",
+            linewidths=0.3,
+        )
+        cbar = fig.colorbar(sc, ax=ax)
+        cbar.set_label(label, fontsize=7)
+        cbar.ax.tick_params(labelsize=7)
+        ax.set_xlabel("Traj. Cost", fontsize=8)
+        ax.tick_params(labelsize=7)
+    axes[0].set_ylabel("Traj. Reward", fontsize=8)
+    fig.savefig(save_plot, format="svg", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    csv_path = os.path.splitext(save_plot)[0] + ".csv"
+    np.savetxt(
+        csv_path,
+        np.stack([costs, rewards, weights, pos_share, neg_share, mixing], axis=1),
+        delimiter=",",
+        header="traj_cost,traj_reward,mean_weight,pos_share,neg_share,mixing",
+        comments="",
+    )
+
+
 def plot_weighted_trajectory_data(data_buffer, num_trajs, env_name, save_plot):
     # plot cost, reward weight
     costs, rewards, weights = get_cost_reward_weight_matrix(data_buffer, num_trajs)
@@ -1215,6 +1294,12 @@ def main(args, cfg_env=None):
                 env_name=env_name,
                 save_plot=f"{args.log_dir}/weight_dataset_{steps}_{args.seed}.svg",
             )
+            plot_segment_share(
+                data_buffer=data_buffer,
+                num_trajs=args.num_union,
+                threshold=config["value_limit"] * train_aux.weight,
+                save_plot=f"{args.log_dir}/segment_share_dataset_{steps}_{args.seed}.svg",
+            )
             logger.nn_model_save(
                 itr=steps,
                 nn_model_saver_element=embedding_model,
@@ -1250,6 +1335,12 @@ def main(args, cfg_env=None):
         num_trajs=args.num_union,
         env_name=env_name,
         save_plot=f"{args.log_dir}/weight_dataset_{args.seed}.svg",
+    )
+    plot_segment_share(
+        data_buffer=data_buffer,
+        num_trajs=args.num_union,
+        threshold=config["value_limit"] * train_aux.weight,
+        save_plot=f"{args.log_dir}/segment_share_dataset_{args.seed}.svg",
     )
 
     logger.close()
