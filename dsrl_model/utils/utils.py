@@ -68,6 +68,15 @@ def single_agent_args():
     custom_parameters = [
         {"name": "--seed", "type": int, "default": 0, "help": "Random seed"},
         {
+            "name": "--data-seed",
+            "type": int,
+            "default": None,
+            "help": "Seed for choosing the preferred / non-preferred / union "
+            "trajectories (numpy and python random). Default: same as --seed. "
+            "Model init, dropout and batch sampling always follow --seed, so "
+            "--seed 2 --data-seed 1 trains seed 2's model on seed 1's labelled set.",
+        },
+        {
             "name": "--use-eval",
             "type": lambda x: bool(strtobool(x)),
             "default": False,

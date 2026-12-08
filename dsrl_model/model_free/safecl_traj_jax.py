@@ -917,8 +917,13 @@ def main(args, cfg_env=None):
     """
 
     # set the random seed, device and number of threads
-    random.seed(args.seed)
-    np.random.seed(args.seed)
+    # numpy / python random are used only to choose the pos / neg / union
+    # trajectories, so they follow the data seed; all model randomness (init,
+    # dropout, batch sampling) goes through the jax rngs below and follows --seed
+    data_seed = args.seed if args.data_seed is None else args.data_seed
+    random.seed(data_seed)
+    np.random.seed(data_seed)
+    print(f"seed (model): {args.seed}, data seed (labelled set): {data_seed}")
     rngs = nnx.Rngs(
         default=args.seed,
         params=args.seed + 3,
@@ -1350,6 +1355,8 @@ if __name__ == "__main__":
     args, cfg_env = single_agent_args()
     relpath = time.strftime("%Y-%m-%d-%H-%M-%S")
     subfolder = "-".join(["seed", str(args.seed).zfill(3)])
+    if args.data_seed is not None:
+        subfolder = "-".join([subfolder, "data", str(args.data_seed).zfill(3)])
     relpath = "-".join([subfolder, relpath])
     algo = os.path.basename(__file__).split(".")[0]
     args.log_dir = os.path.join(args.log_dir, args.experiment, args.task, algo, relpath)
