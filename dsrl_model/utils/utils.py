@@ -355,7 +355,7 @@ def single_agent_args():
         {
             "name": "--data-sampling",
             "type": str,
-            "default": "legacy",
+            "default": "stratified",
             "choices": ["legacy", "stratified"],
             "help": "How data-inpaint=full picks the preferred / non-preferred / union "
             "trajectories. legacy: original rule (used by all existing baselines). "
