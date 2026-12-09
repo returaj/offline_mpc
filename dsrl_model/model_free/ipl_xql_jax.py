@@ -437,8 +437,12 @@ def train_n_steps(
 
 def main(args, cfg_env=None):
     # set the random seed, device and number of threads
-    random.seed(args.seed)
-    np.random.seed(args.seed)
+    # numpy / python random are used only to choose the pos / neg / union
+    # trajectories, so they follow the data seed; model randomness follows --seed
+    data_seed = args.seed if args.data_seed is None else args.data_seed
+    random.seed(data_seed)
+    np.random.seed(data_seed)
+    print(f"seed (model): {args.seed}, data seed (labelled set): {data_seed}")
     rngs = nnx.Rngs(
         default=args.seed,
         params=args.seed + 3,
@@ -461,6 +465,8 @@ def main(args, cfg_env=None):
     trajectory_cfg["num_union_trajectories"] = args.num_union
     trajectory_cfg["non_pref_noise"] = args.non_pref_noise
     trajectory_cfg["data_inpaint"] = args.data_inpaint
+    trajectory_cfg["data_sampling"] = args.data_sampling
+    trajectory_cfg["data_seed"] = data_seed
     trajectory_cfg["inpaint_ranges"] = trajectory_data[args.data_inpaint]
 
     config = {**default_cfg, **trajectory_cfg}
@@ -768,6 +774,10 @@ if __name__ == "__main__":
     args, cfg_env = single_agent_args()
     relpath = time.strftime("%Y-%m-%d-%H-%M-%S")
     subfolder = "-".join(["seed", str(args.seed).zfill(3)])
+    if args.data_seed is not None:
+        subfolder = "-".join([subfolder, "data", str(args.data_seed).zfill(3)])
+    if args.data_sampling != "legacy":
+        subfolder = "-".join([subfolder, "sampling", args.data_sampling])
     relpath = "-".join([subfolder, relpath])
     algo = os.path.basename(__file__).split(".")[0]
     args.log_dir = os.path.join(args.log_dir, args.experiment, args.task, algo, relpath)

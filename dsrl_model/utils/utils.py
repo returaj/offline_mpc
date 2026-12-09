@@ -353,6 +353,18 @@ def single_agent_args():
             "help": "set data inpaint tuple from full, reward_only, cost_only",
         },
         {
+            "name": "--data-sampling",
+            "type": str,
+            "default": "legacy",
+            "choices": ["legacy", "stratified"],
+            "help": "How data-inpaint=full picks the preferred / non-preferred / union "
+            "trajectories. legacy: original rule (used by all existing baselines). "
+            "stratified: high-cost negatives spread across reward, exactly the requested "
+            "number of negatives, a separate random stream per set seeded by the data seed "
+            "(so the same positive / negatives are picked whatever the other set sizes), "
+            "and the union drawn from a fixed per-seed order.",
+        },
+        {
             "name": "--preferred-label",
             "type": float,
             "default": 1.0,

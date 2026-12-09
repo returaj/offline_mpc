@@ -208,7 +208,125 @@ def get_cost_pos_neg_and_union_data(d4rl_data, config):
     return pos_shuffled_idx, neg_shuffled_idx, union_shuffled_idx
 
 
+def _without(idx, exclude):
+    return np.asarray(idx, dtype=np.int64)[~np.isin(idx, exclude)]
+
+
+def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
+    """data-inpaint=full with data_sampling="stratified".
+
+    Pools are the same as the legacy rule:
+      preferred:     top 5% by reward among the lowest 5% by cost
+      non-preferred: two separate draws, half from the lowest 1% by reward and
+                     half from the highest 10% by cost (a trajectory needs to be
+                     in only one pool)
+
+    Differences from legacy:
+      * High-cost negatives are spread across the reward range of the high-cost
+        pool (one draw per reward-quantile bin), so the non-preferred set always
+        holds high-cost / high-reward trajectories and reward alone cannot
+        separate it from the preferred set.
+      * The two negative pools are drawn disjointly, so exactly the requested
+        number of negatives is returned (legacy np.union1d could return fewer).
+      * Each set has its own random stream and excludes only count-independent
+        pools, so for one data seed the selection does not depend on the other
+        sets' sizes: --num-preferred 1 --num-non-preferred 0 gives the same
+        preferred trajectory as 1/10, and 0/10 gives the same 10 negatives as
+        1/10. The union is the first num_union trajectories of a fixed per-seed
+        order that are not labelled, so it differs between such configs only by
+        the few labelled trajectories that are dropped (they become eligible).
+    """
+    traj_reward = np.sum(d4rl_data["rewards"], axis=1)
+    traj_cost = np.sum(d4rl_data["costs"], axis=1)
+    num_trajs = traj_reward.shape[0]
+    sorted_reward_idx = np.argsort(traj_reward)
+    sorted_cost_idx = np.argsort(traj_cost)
+
+    num_pos_traj = config["num_positive_trajectories"]
+    num_neg_traj = config["num_negative_trajectories"]
+    num_union_traj = config["num_union_trajectories"]
+
+    # independent stream per set, seeded directly by the data seed so the
+    # selection does not depend on any earlier use of the global numpy state;
+    # callers that do not pass data_seed fall back to one global draw
+    base_seed = config.get("data_seed")
+    if base_seed is None:
+        base_seed = int(np.random.randint(2**31 - 1))
+    base_seed = int(base_seed)
+    rng_pos, rng_neg, rng_union = (
+        np.random.default_rng([base_seed, k]) for k in range(3)
+    )
+
+    # count-independent pools
+    low_cost_idx = sorted_cost_idx[: int(0.05 * num_trajs)]
+    low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx])]
+    pos_pool = low_cost_idx[int(0.95 * low_cost_idx.shape[0]) :]
+    low_reward_pool = _without(sorted_reward_idx[: int(0.01 * num_trajs)], pos_pool)
+    high_cost_pool = _without(sorted_cost_idx[int(0.9 * num_trajs) :], pos_pool)
+    labelled_pools = np.concatenate([pos_pool, low_reward_pool, high_cost_pool])
+
+    # preferred dataset: best-reward trajectories of the pool (deterministic),
+    # noisy ones drawn outside every labelled pool
+    num_true_pos_traj = int(num_pos_traj * (1.0 - config.get("pref_noise", 0.0)))
+    num_false_pos_traj = num_pos_traj - num_true_pos_traj
+    num_true_pos_traj = min(len(pos_pool), num_true_pos_traj)
+    true_pos_idx = pos_pool[len(pos_pool) - num_true_pos_traj :]
+    false_pos_idx = rng_pos.choice(
+        _without(np.arange(num_trajs), labelled_pools),
+        size=num_false_pos_traj,
+        replace=False,
+    )
+    pos_shuffled_idx = np.concatenate([true_pos_idx, false_pos_idx]).astype(np.int64)
+    rng_pos.shuffle(pos_shuffled_idx)
+
+    # non-preferred dataset
+    num_true_neg_traj = int(num_neg_traj * (1.0 - config["non_pref_noise"]))
+    num_false_neg_traj = num_neg_traj - num_true_neg_traj
+
+    num_low_reward = min(num_true_neg_traj // 2, low_reward_pool.shape[0])
+    low_reward_idx = rng_neg.choice(low_reward_pool, size=num_low_reward, replace=False)
+
+    high_cost_pool = _without(high_cost_pool, low_reward_idx)
+    num_high_cost = min(num_true_neg_traj - num_low_reward, high_cost_pool.shape[0])
+    high_cost_idx = np.array([], dtype=np.int64)
+    if num_high_cost > 0:
+        by_reward = high_cost_pool[np.argsort(traj_reward[high_cost_pool])]
+        high_cost_idx = np.array(
+            [rng_neg.choice(b) for b in np.array_split(by_reward, num_high_cost)],
+            dtype=np.int64,
+        )
+    true_neg_idx = np.concatenate([low_reward_idx, high_cost_idx]).astype(np.int64)
+    false_neg_idx = rng_neg.choice(
+        _without(np.arange(num_trajs), labelled_pools),
+        size=num_false_neg_traj,
+        replace=False,
+    )
+    neg_shuffled_idx = np.concatenate([true_neg_idx, false_neg_idx]).astype(np.int64)
+    rng_neg.shuffle(neg_shuffled_idx)
+
+    # union dataset: fixed per-seed order, labelled trajectories skipped
+    union_order = _without(
+        rng_union.permutation(num_trajs),
+        np.concatenate([pos_shuffled_idx, neg_shuffled_idx]),
+    )
+    num_union_traj = len(union_order) if num_union_traj < 0 else num_union_traj
+    union_shuffled_idx = union_order[: min(len(union_order), num_union_traj)]
+
+    print(f"Number of true positive trajectory dataset: {true_pos_idx.shape[0]}")
+    print(f"Number of false positive trajectory dataset: {false_pos_idx.shape[0]}")
+    print(f"Number of true negative trajectory dataset: {true_neg_idx.shape[0]}")
+    print(f"Number of false negative trajectory dataset: {false_neg_idx.shape[0]}")
+    print(
+        f"Stratified negatives: {num_low_reward} low-reward, {num_high_cost} high-cost "
+        f"(reward of high-cost negatives: {np.sort(traj_reward[high_cost_idx]).round(2)})"
+    )
+    return pos_shuffled_idx, neg_shuffled_idx, union_shuffled_idx
+
+
 def get_full_pos_neg_and_union_data(d4rl_data, config):
+    if config.get("data_sampling", "legacy") == "stratified":
+        return get_full_stratified_pos_neg_and_union_data(d4rl_data, config)
+
     traj_reward = np.sum(d4rl_data["rewards"], axis=1)
     traj_cost = np.sum(d4rl_data["costs"], axis=1)
 
