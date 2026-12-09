@@ -397,6 +397,7 @@ def main(args, cfg_env=None):
     trajectory_cfg["non_pref_noise"] = args.non_pref_noise
     trajectory_cfg["data_inpaint"] = args.data_inpaint
     trajectory_cfg["data_sampling"] = args.data_sampling
+    trajectory_cfg["low_reward_neg_frac"] = args.low_reward_neg_frac
     trajectory_cfg["data_seed"] = data_seed
     trajectory_cfg["inpaint_ranges"] = trajectory_data[args.data_inpaint]
 
@@ -737,6 +738,8 @@ if __name__ == "__main__":
         subfolder = "-".join([subfolder, "data", str(args.data_seed).zfill(3)])
     if args.data_sampling != "legacy":
         subfolder = "-".join([subfolder, "sampling", args.data_sampling])
+    if args.data_sampling == "stratified" and args.low_reward_neg_frac != 0.5:
+        subfolder = "-".join([subfolder, "lowrew", str(args.low_reward_neg_frac)])
     relpath = "-".join([subfolder, relpath])
     algo = os.path.basename(__file__).split(".")[0]
     args.log_dir = os.path.join(args.log_dir, args.experiment, args.task, algo, relpath)

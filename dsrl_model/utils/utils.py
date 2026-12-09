@@ -365,6 +365,14 @@ def single_agent_args():
             "and the union drawn from a fixed per-seed order.",
         },
         {
+            "name": "--low-reward-neg-frac",
+            "type": float,
+            "default": 0.2,
+            "help": "data-sampling=stratified only: share of the non-preferred trajectories "
+            "drawn from the low-reward pool; the rest come from the high-cost pool "
+            "(e.g. 0.2 with 10 negatives = 2 low-reward + 8 high-cost).",
+        },
+        {
             "name": "--preferred-label",
             "type": float,
             "default": 1.0,

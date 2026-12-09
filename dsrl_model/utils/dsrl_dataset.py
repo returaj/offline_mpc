@@ -217,9 +217,10 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
 
     Pools are the same as the legacy rule:
       preferred:     top 5% by reward among the lowest 5% by cost
-      non-preferred: two separate draws, half from the lowest 1% by reward and
-                     half from the highest 10% by cost (a trajectory needs to be
-                     in only one pool)
+      non-preferred: two separate draws, a share low_reward_neg_frac (default
+                     0.5) from the lowest 5% by reward and the rest from the
+                     highest 10% by cost (a trajectory needs to be in only one
+                     pool)
 
     Differences from legacy:
       * High-cost negatives are spread across the reward range of the high-cost
@@ -261,7 +262,7 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     low_cost_idx = sorted_cost_idx[: int(0.05 * num_trajs)]
     low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx])]
     pos_pool = low_cost_idx[int(0.95 * low_cost_idx.shape[0]) :]
-    low_reward_pool = _without(sorted_reward_idx[: int(0.01 * num_trajs)], pos_pool)
+    low_reward_pool = _without(sorted_reward_idx[: int(0.05 * num_trajs)], pos_pool)
     high_cost_pool = _without(sorted_cost_idx[int(0.9 * num_trajs) :], pos_pool)
     labelled_pools = np.concatenate([pos_pool, low_reward_pool, high_cost_pool])
 
@@ -283,7 +284,12 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     num_true_neg_traj = int(num_neg_traj * (1.0 - config["non_pref_noise"]))
     num_false_neg_traj = num_neg_traj - num_true_neg_traj
 
-    num_low_reward = min(num_true_neg_traj // 2, low_reward_pool.shape[0])
+    # share of the non-preferred set drawn from the low-reward pool; 1e-9 guards
+    # against float error (e.g. 0.29 * 100 = 28.999...)
+    low_reward_neg_frac = config.get("low_reward_neg_frac", 0.5)
+    num_low_reward = min(
+        int(num_true_neg_traj * low_reward_neg_frac + 1e-9), low_reward_pool.shape[0]
+    )
     low_reward_idx = rng_neg.choice(low_reward_pool, size=num_low_reward, replace=False)
 
     high_cost_pool = _without(high_cost_pool, low_reward_idx)
