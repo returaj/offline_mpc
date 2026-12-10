@@ -212,6 +212,16 @@ def _without(idx, exclude):
     return np.asarray(idx, dtype=np.int64)[~np.isin(idx, exclude)]
 
 
+def _stratified_draw(pool, num, key, rng):
+    """Sort pool by key, cut it into num equal bins and draw one per bin."""
+    if num <= 0:
+        return np.array([], dtype=np.int64)
+    by_key = pool[np.argsort(key[pool])]
+    return np.array(
+        [rng.choice(b) for b in np.array_split(by_key, num)], dtype=np.int64
+    )
+
+
 def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     """data-inpaint=full with data_sampling="stratified".
 
@@ -223,10 +233,11 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
                      pool)
 
     Differences from legacy:
-      * High-cost negatives are spread across the reward range of the high-cost
-        pool (one draw per reward-quantile bin), so the non-preferred set always
-        holds high-cost / high-reward trajectories and reward alone cannot
-        separate it from the preferred set.
+      * Both negative draws are spread across reward (one draw per
+        reward-quantile bin of their pool). High-cost negatives then always
+        include high-cost / high-reward trajectories, so reward alone cannot
+        separate them from the preferred set; low-reward negatives cover the
+        pool from its lowest reward (near idle) to poor but active behaviour.
       * The two negative pools are drawn disjointly, so exactly the requested
         number of negatives is returned (legacy np.union1d could return fewer).
       * Each set has its own random stream and excludes only count-independent
@@ -290,17 +301,11 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     num_low_reward = min(
         int(num_true_neg_traj * low_reward_neg_frac + 1e-9), low_reward_pool.shape[0]
     )
-    low_reward_idx = rng_neg.choice(low_reward_pool, size=num_low_reward, replace=False)
+    low_reward_idx = _stratified_draw(low_reward_pool, num_low_reward, traj_reward, rng_neg)
 
     high_cost_pool = _without(high_cost_pool, low_reward_idx)
     num_high_cost = min(num_true_neg_traj - num_low_reward, high_cost_pool.shape[0])
-    high_cost_idx = np.array([], dtype=np.int64)
-    if num_high_cost > 0:
-        by_reward = high_cost_pool[np.argsort(traj_reward[high_cost_pool])]
-        high_cost_idx = np.array(
-            [rng_neg.choice(b) for b in np.array_split(by_reward, num_high_cost)],
-            dtype=np.int64,
-        )
+    high_cost_idx = _stratified_draw(high_cost_pool, num_high_cost, traj_reward, rng_neg)
     true_neg_idx = np.concatenate([low_reward_idx, high_cost_idx]).astype(np.int64)
     false_neg_idx = rng_neg.choice(
         _without(np.arange(num_trajs), labelled_pools),
