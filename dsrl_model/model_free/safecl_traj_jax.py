@@ -282,6 +282,37 @@ def get_segment_share(data_buffer, num_trajs, threshold):
     return n_pos / n_valid, n_neg / n_valid
 
 
+@functools.partial(jax.jit, static_argnames=["num_trajs"])
+def get_union_traj_score(data_buffer, num_trajs):
+    """Per union buffer index: score in [-1, 1] of the trajectory it belongs to.
+
+    Trajectories are ranked by the mean stored weight of their valid segment
+    starts; score = 2 * percentile rank - 1 (best +1, median 0, worst -1). Ties
+    share their average rank, so before any weight is assigned every score is 0.
+    """
+    weights = data_buffer.union_weight
+    priorities = data_buffer.union_priorities
+
+    valid = (priorities != 0).astype(weights.dtype)
+    start = (priorities != 0) & jnp.concatenate(
+        [jnp.array([True]), priorities[:-1] == 0]
+    )
+    # the zero-priority tail of a trajectory keeps that trajectory's id
+    segment_ids = jnp.cumsum(start) - 1
+
+    n_valid = jax.ops.segment_sum(valid, segment_ids, num_trajs)
+    w_sum = jax.ops.segment_sum(valid * weights, segment_ids, num_trajs)
+    mean_w = w_sum / jnp.clip(n_valid, min=1.0)
+
+    # average percentile rank: (#lower + (#equal - 1) / 2) / (n - 1)
+    lower = jnp.sum(mean_w[None, :] < mean_w[:, None], axis=1)
+    equal = jnp.sum(mean_w[None, :] == mean_w[:, None], axis=1)
+    rank = (lower + 0.5 * (equal - 1)) / jnp.maximum(num_trajs - 1, 1)
+    traj_score = 2.0 * rank - 1.0
+
+    return traj_score[jnp.clip(segment_ids, 0, num_trajs - 1)]
+
+
 def plot_segment_share(data_buffer, num_trajs, threshold, save_plot):
     """Diagnostic: is a trajectory's near-zero mean weight a mix of segments in
     both sinks (mixed) or segments in neither sink (neutral)?
@@ -665,8 +696,10 @@ def embedding_grad_aux_fun(
 
 
 def policy_grad_aux_fun(
-    policy_model, data, union_weight, pos_scale, union_scale, config
+    policy_model, data, union_weight, union_traj_score, pos_scale, union_scale, config
 ):
+    """union_traj_score (B,): trajectory score in [-1, 1] of each union segment,
+    used only by pi_baseline_type == 'traj_rank'."""
     batch, horizon, _ = data.union_obs.shape
 
     # B X obs/act_dim
@@ -687,10 +720,15 @@ def policy_grad_aux_fun(
         pi_baseline = softer_max(union_weight, config.pi_temp)
     elif config.pi_baseline_type == "mean_std":
         pi_baseline = union_weight.mean() + config.pi_alpha * union_weight.std()
+    elif config.pi_baseline_type == "traj_rank":
+        # no baseline: a constant baseline only rescales every weight
+        pi_baseline = 0.0
     else:
         pi_baseline = config.pi_alpha
 
-    def fwd_loss(policy_model, target_obs, target_act, logw, scale, is_pos):
+    def fwd_loss(
+        policy_model, target_obs, target_act, logw, traj_score, scale, is_pos
+    ):
         # BH; 'nll': weighted ML of the dataset action (AWR/AWAC/IQL policy
         # extraction), 'sample_l2': L2 between a sampled and the dataset action
         step_loss, _, log_pi = policy_bc_loss(
@@ -701,6 +739,10 @@ def policy_grad_aux_fun(
 
         # B
         weight = jnp.exp(jnp.clip((logw - pi_baseline) / config.pi_temp, max=5.0))
+        if config.pi_baseline_type == "traj_rank":
+            # trajectory factor, outside the cap so the top trajectories are not
+            # flattened: exp(w / T) * exp(alpha * traj_score)
+            weight = weight * jnp.exp(config.pi_alpha * traj_score)
         if config.pi_filter_neg and not is_pos:
             # do not imitate union segments with negative weight at all
             weight = weight * (logw >= 0.0)
@@ -719,31 +761,38 @@ def policy_grad_aux_fun(
             target_union_obs,
             target_union_act,
             union_weight,
+            union_traj_score,
             union_scale,
             is_pos=False,
         )
 
     def pos_loss_fun(policy_model):
         pos_weight = jnp.ones_like(union_weight)
+        # the labelled positive counts as the best-ranked trajectory
+        pos_traj_score = jnp.ones_like(union_weight)
         return fwd_loss(
             policy_model,
             target_pos_obs,
             target_pos_act,
             pos_weight,
+            pos_traj_score,
             pos_scale,
             is_pos=True,
         )
 
     # gradients of the two terms are taken separately so that their norms can be
-    # logged; the applied gradient is their sum, i.e. the gradient of
-    # union_loss + pos_loss as before.
+    # logged; the applied gradient is the union gradient, plus the positive one
+    # when pi_pos_grad is set (= the gradient of union_loss + pos_loss).
     (_, union_aux), union_grads = nnx.value_and_grad(union_loss_fun, has_aux=True)(
         policy_model
     )
     (_, pos_aux), pos_grads = nnx.value_and_grad(pos_loss_fun, has_aux=True)(
         policy_model
     )
-    grads = jax.tree_util.tree_map(jnp.add, union_grads, pos_grads)
+    if config.pi_pos_grad:
+        grads = jax.tree_util.tree_map(jnp.add, union_grads, pos_grads)
+    else:
+        grads = union_grads
 
     union_norm = get_tree_norm(union_grads)
     pos_norm = get_tree_norm(pos_grads)
@@ -763,7 +812,15 @@ def policy_grad_aux_fun(
 
 
 def train_step(
-    state, batch_data, config, train_aux, has_positive, has_negative, do_warmup, key
+    state,
+    batch_data,
+    union_traj_score,
+    config,
+    train_aux,
+    has_positive,
+    has_negative,
+    do_warmup,
+    key,
 ):
     union_score, union_weight, union_sink_aux = get_union_sink(
         curriculum_embedding_model=state.models.curriculum_embedding,
@@ -791,6 +848,7 @@ def train_step(
         policy_model=state.models.policy,
         data=batch_data,
         union_weight=union_weight,  # pass union weight to learn policy
+        union_traj_score=union_traj_score,
         pos_scale=1.0 * has_positive,
         union_scale=1.0 * do_warmup,
         config=config,
@@ -852,9 +910,19 @@ def train_n_steps(
             data_buffer, pos_idxs[i], neg_idxs[i], union_idxs[i]
         )
 
+        if config.pi_baseline_type == "traj_rank":
+            # trajectory ranks from the current stored weights (cheap: one
+            # segment_sum over the union buffer and a num_union^2 comparison)
+            union_traj_score = get_union_traj_score(
+                data_buffer, config.num_union_trajectories
+            )[union_idxs[i]]
+        else:
+            union_traj_score = jnp.zeros(union_idxs[i].shape, dtype=jnp.float32)
+
         union_weight, sink_aux, *other_aux = train_step(
             state=state,
             batch_data=batch_data,
+            union_traj_score=union_traj_score,
             config=config,
             train_aux=train_aux,
             has_positive=has_positive,
@@ -1000,6 +1068,7 @@ def main(args, cfg_env=None):
     config["pi_actor"] = args.pi_actor
     config["pi_loss"] = args.pi_loss
     config["pi_filter_neg"] = args.pi_filter_neg
+    config["pi_pos_grad"] = args.pi_pos_grad
     config["pi_lr_schedule"] = args.pi_lr_schedule
     config["embd_lr_schedule"] = args.embd_lr_schedule
     config["embd_input_ln"] = args.embd_input_ln
@@ -1008,6 +1077,12 @@ def main(args, cfg_env=None):
     config["embd_hard_neg_gamma"] = args.embd_hard_neg_gamma
     assert config["embd_hard_neg_gamma"] >= 0.0, config["embd_hard_neg_gamma"]
     check_policy_config(config["pi_actor"], config["pi_loss"])
+    assert config["pi_baseline_type"] in (
+        "constant",
+        "softer_max",
+        "mean_std",
+        "traj_rank",
+    ), config["pi_baseline_type"]
     assert config["pi_lr_schedule"] in ("constant", "cosine"), config["pi_lr_schedule"]
     assert config["embd_lr_schedule"] in ("constant", "warmup"), config[
         "embd_lr_schedule"

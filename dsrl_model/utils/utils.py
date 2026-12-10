@@ -415,7 +415,10 @@ def single_agent_args():
             "name": "--policy-baseline-type",
             "type": str,
             "default": "constant",
-            "help": "policy baseline type can be 'constant', 'softer_max', 'mean_std'",
+            "help": "policy baseline type can be 'constant', 'softer_max', 'mean_std', "
+            "'traj_rank' (safecl_traj: weight = exp(w / T) * exp(alpha * traj_score), "
+            "traj_score in [-1, 1] is the percentile rank of the segment's trajectory "
+            "by its mean union weight; --alpha is the trajectory strength)",
         },
         {
             "name": "--policy-weight-type",
@@ -466,6 +469,14 @@ def single_agent_args():
             "default": False,
             "help": "safecl_traj: zero policy weight for union segments with negative "
             "weight (judged non-preferred)",
+        },
+        {
+            "name": "--pi-pos-grad",
+            "type": lambda x: bool(strtobool(x)),
+            "default": False,
+            "help": "safecl_traj: add the gradient of the labelled-positive policy loss "
+            "to the policy update (False: only the union loss trains the policy; the "
+            "positive loss is still computed and logged)",
         },
         {
             "name": "--pi-lr-schedule",
