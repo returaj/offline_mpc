@@ -373,6 +373,21 @@ def single_agent_args():
             "(e.g. 0.2 with 10 negatives = 2 low-reward + 8 high-cost).",
         },
         {
+            "name": "--bc-safe-cost-quantile",
+            "type": float,
+            "default": 0.25,
+            "help": "run_bc_safe only: keep union trajectories whose cost is at most "
+            "this quantile of the union trajectory costs.",
+        },
+        {
+            "name": "--bc-safe-reward-quantile",
+            "type": float,
+            "default": 0.25,
+            "help": "run_bc_safe only: keep union trajectories whose reward is above "
+            "this quantile of the union trajectory rewards (drops idle trajectories). "
+            "0 keeps every low-cost trajectory.",
+        },
+        {
             "name": "--preferred-label",
             "type": float,
             "default": 1.0,
