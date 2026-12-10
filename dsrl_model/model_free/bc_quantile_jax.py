@@ -5,8 +5,9 @@ Behaviour cloning on the "safe & useful" union trajectories only: cost at most t
 --bc-safe-cost-quantile of the union costs and reward above the
 --bc-safe-reward-quantile of the union rewards (defaults 0.25 / 0.25).
 
-Everything else is kept identical to safecl_traj_jax.py so the only difference
-is which data are imitated and with what weight:
+Everything else is set up like safecl_traj_jax.py (with its own copy of the
+config, so SafeCL changes do not leak in) so the only difference is which data
+are imitated and with what weight:
   - the same union set (same --seed / --data-seed / --data-sampling selection),
   - the same observation normalisation (union statistics),
   - the same policy class, NLL loss, optimiser, gradient clipping and lr,
@@ -32,9 +33,6 @@ import numpy as np
 import optax
 from flax import nnx, struct
 
-from dsrl_model.model_free.safecl_traj_jax import (default_cfg, discounted_sum,
-                                                   trajectory_cfg,
-                                                   trajectory_data)
 from dsrl_model.utils.buffer_jax import SafeCLBuffer
 from dsrl_model.utils.dsrl_dataset import (get_dataset_in_d4rl_format,
                                            get_normalized_data,
@@ -47,6 +45,46 @@ from dsrl_model.utils.utils import (make_static_config_from_dict,
                                     single_agent_args)
 
 EPS = 1e-6
+
+# Own config: values match safecl_traj_jax at the time of writing, but they are
+# kept here so changes to SafeCL's defaults do not change BC runs.
+default_cfg = {
+    "log_freq": int(1e4),
+    "save_freq": int(2e4),
+    "hidden_size": 256,
+    "max_grad_norm": 5.0,
+    "gamma": 0.9,  # discount over the segment in the policy loss
+    "action_repeat": 1,
+    "train_horizon": 50,
+    "weight_decay": 0.01,
+    "total_iteration": int(1e6),
+}
+
+trajectory_cfg = {
+    "density": 1.0,
+    "target_cost": 25.0,
+    "inpaint_ranges": None,
+    "num_positive_trajectories": 0,
+    "num_negative_trajectories": 50,
+    "num_union_trajectories": -1,
+}
+
+trajectory_data = {
+    "full": None,
+    "reward_only": None,
+    "cost_only": ((0.0, 1.0, 0.0, 0.5),),
+}
+
+
+def discounted_sum(vector_x, gamma):
+    """sum_t gamma^t x[t] over the leading (horizon) axis."""
+    horizon = vector_x.shape[0]
+
+    def body_fun(t, cumsum):
+        return vector_x[horizon - 1 - t] + gamma * cumsum
+
+    init_cumsum = jnp.zeros_like(vector_x[0], dtype=vector_x.dtype)
+    return jax.lax.fori_loop(0, horizon, body_fun, init_cumsum)
 
 
 @struct.dataclass
