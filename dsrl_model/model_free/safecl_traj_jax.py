@@ -161,10 +161,13 @@ class PolicyAux:
         loss: float = 0.0
         weight: float = 0.0
         entropy: float = 0.0
+        grad_norm: float = 0.0
 
     pos: Value = Value()
     union: Value = Value()
     pi_baseline: float = 0.0
+    grad_norm: float = 0.0  # norm of the summed (applied) gradient
+    grad_cos: float = 0.0  # cosine between union and pos gradients
 
 
 def evaluate_bc_policy(eval_env, bc_policy, mu_obs, std_obs):
@@ -710,8 +713,8 @@ def policy_grad_aux_fun(
             entropy=-log_pi.mean(),
         )
 
-    def loss_fun(policy_model):
-        union_loss, union_aux = fwd_loss(
+    def union_loss_fun(policy_model):
+        return fwd_loss(
             policy_model,
             target_union_obs,
             target_union_act,
@@ -719,8 +722,10 @@ def policy_grad_aux_fun(
             union_scale,
             is_pos=False,
         )
+
+    def pos_loss_fun(policy_model):
         pos_weight = jnp.ones_like(union_weight)
-        pos_loss, pos_aux = fwd_loss(
+        return fwd_loss(
             policy_model,
             target_pos_obs,
             target_pos_act,
@@ -728,15 +733,31 @@ def policy_grad_aux_fun(
             pos_scale,
             is_pos=True,
         )
-        loss = union_loss + pos_loss
-        return loss, PolicyAux(
-            union=union_aux,
-            pos=pos_aux,
-            pi_baseline=pi_baseline,
-        )
 
-    grad_fun = nnx.value_and_grad(loss_fun, has_aux=True)
-    (loss, policy_aux), grads = grad_fun(policy_model)
+    # gradients of the two terms are taken separately so that their norms can be
+    # logged; the applied gradient is their sum, i.e. the gradient of
+    # union_loss + pos_loss as before.
+    (_, union_aux), union_grads = nnx.value_and_grad(union_loss_fun, has_aux=True)(
+        policy_model
+    )
+    (_, pos_aux), pos_grads = nnx.value_and_grad(pos_loss_fun, has_aux=True)(
+        policy_model
+    )
+    grads = jax.tree_util.tree_map(jnp.add, union_grads, pos_grads)
+
+    union_norm = get_tree_norm(union_grads)
+    pos_norm = get_tree_norm(pos_grads)
+    dot = jax.tree_util.tree_reduce(
+        jnp.add,
+        jax.tree_util.tree_map(lambda a, b: jnp.sum(a * b), union_grads, pos_grads),
+    )
+    policy_aux = PolicyAux(
+        union=union_aux.replace(grad_norm=union_norm),
+        pos=pos_aux.replace(grad_norm=pos_norm),
+        pi_baseline=pi_baseline,
+        grad_norm=get_tree_norm(grads),
+        grad_cos=dot / (union_norm * pos_norm + EPS),
+    )
 
     return grads, policy_aux
 
@@ -1251,6 +1272,10 @@ def main(args, cfg_env=None):
         logger.log_tabular("Mean/pi_pos_weight", policy_aux.pos.weight.item())
         logger.log_tabular("Mean/pi_pos_entropy", policy_aux.pos.entropy.item())
         logger.log_tabular("Mean/pi_baseline", policy_aux.pi_baseline.item())
+        logger.log_tabular("Grad/pi_union_norm", policy_aux.union.grad_norm.item())
+        logger.log_tabular("Grad/pi_pos_norm", policy_aux.pos.grad_norm.item())
+        logger.log_tabular("Grad/pi_total_norm", policy_aux.grad_norm.item())
+        logger.log_tabular("Grad/pi_union_pos_cos", policy_aux.grad_cos.item())
 
         logger.log_tabular(
             "NonPrefScore/union_pos_sink", sink_aux.pos_sink_nonpref.item()
