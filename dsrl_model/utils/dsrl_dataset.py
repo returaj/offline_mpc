@@ -226,7 +226,10 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     """data-inpaint=full with data_sampling="stratified".
 
     Pools are the same as the legacy rule:
-      preferred:     top 5% by reward among the lowest 5% by cost
+      preferred:     top 5% by reward among the lowest 5% by cost (pos_sampling
+                     "top", default); with pos_sampling "stratified" the top
+                     pos_reward_frac (0.20) by reward among the lowest
+                     pos_cost_frac (0.10) by cost, one draw per reward bin
       non-preferred: two separate draws, a share low_reward_neg_frac (default
                      0.5) from the lowest 5% by reward and the rest from the
                      highest 10% by cost (a trajectory needs to be in only one
@@ -270,19 +273,38 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     )
 
     # count-independent pools
-    low_cost_idx = sorted_cost_idx[: int(0.05 * num_trajs)]
-    low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx])]
-    pos_pool = low_cost_idx[int(0.95 * low_cost_idx.shape[0]) :]
+    pos_sampling = config.get("pos_sampling", "top")
+    if pos_sampling == "top":
+        # top 5% by reward among the lowest 5% by cost; the best ones are taken
+        low_cost_idx = sorted_cost_idx[: int(0.05 * num_trajs)]
+        low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx])]
+        pos_pool = low_cost_idx[int(0.95 * low_cost_idx.shape[0]) :]
+    elif pos_sampling == "stratified":
+        # top pos_reward_frac by reward among the lowest pos_cost_frac by cost;
+        # drawn one per reward bin so the positives cover different behaviour
+        pos_cost_frac = config.get("pos_cost_frac", 0.10)
+        pos_reward_frac = config.get("pos_reward_frac", 0.20)
+        assert 0.0 < pos_cost_frac <= 1.0 and 0.0 < pos_reward_frac <= 1.0
+        # ties in cost (many zero-cost trajectories in some envs) are broken by
+        # higher reward, so the low-cost set never drops a better safe trajectory
+        by_cost = np.lexsort((-traj_reward, traj_cost))
+        low_cost_idx = by_cost[: int(pos_cost_frac * num_trajs)]
+        low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx], kind="stable")]
+        pos_pool = low_cost_idx[
+            int((1.0 - pos_reward_frac) * low_cost_idx.shape[0] + 1e-9) :
+        ]
+    else:
+        raise ValueError(f"pos_sampling must be 'top' or 'stratified': {pos_sampling}")
     low_reward_pool = _without(sorted_reward_idx[: int(0.05 * num_trajs)], pos_pool)
     high_cost_pool = _without(sorted_cost_idx[int(0.9 * num_trajs) :], pos_pool)
     labelled_pools = np.concatenate([pos_pool, low_reward_pool, high_cost_pool])
 
-    # preferred dataset: best-reward trajectories of the pool (deterministic),
+    # preferred dataset: spread across the pool's reward range ("stratified"),
     # noisy ones drawn outside every labelled pool
     num_true_pos_traj = int(num_pos_traj * (1.0 - config.get("pref_noise", 0.0)))
     num_false_pos_traj = num_pos_traj - num_true_pos_traj
     num_true_pos_traj = min(len(pos_pool), num_true_pos_traj)
-    true_pos_idx = pos_pool[len(pos_pool) - num_true_pos_traj :]
+    true_pos_idx = _stratified_draw(pos_pool, num_true_pos_traj, traj_reward, rng_pos)
     false_pos_idx = rng_pos.choice(
         _without(np.arange(num_trajs), labelled_pools),
         size=num_false_pos_traj,

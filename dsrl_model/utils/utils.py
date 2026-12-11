@@ -373,6 +373,31 @@ def single_agent_args():
             "(e.g. 0.2 with 10 negatives = 2 low-reward + 8 high-cost).",
         },
         {
+            "name": "--pos-sampling",
+            "type": str,
+            "default": "stratified",
+            "choices": ["top", "stratified"],
+            "help": "data-sampling=stratified only: how the preferred trajectories are "
+            "picked. top: the best-reward ones among the lowest 5%% cost / top 5%% "
+            "reward (original). stratified: one draw per reward bin from the top "
+            "--pos-reward-frac by reward among the lowest --pos-cost-frac by cost, "
+            "for more varied positives.",
+        },
+        {
+            "name": "--pos-cost-frac",
+            "type": float,
+            "default": 0.10,
+            "help": "pos-sampling=stratified: preferred pool = lowest this fraction "
+            "of trajectories by cost (default 0.10)",
+        },
+        {
+            "name": "--pos-reward-frac",
+            "type": float,
+            "default": 0.20,
+            "help": "pos-sampling=stratified: preferred pool = top this fraction by "
+            "reward within the low-cost set (default 0.20)",
+        },
+        {
             "name": "--bc-safe-cost-quantile",
             "type": float,
             "default": 0.25,

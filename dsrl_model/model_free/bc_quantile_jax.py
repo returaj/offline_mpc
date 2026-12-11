@@ -172,6 +172,9 @@ def main(args, cfg_env=None):
     trajectory_cfg["data_inpaint"] = args.data_inpaint
     trajectory_cfg["data_sampling"] = args.data_sampling
     trajectory_cfg["low_reward_neg_frac"] = args.low_reward_neg_frac
+    trajectory_cfg["pos_sampling"] = args.pos_sampling
+    trajectory_cfg["pos_cost_frac"] = args.pos_cost_frac
+    trajectory_cfg["pos_reward_frac"] = args.pos_reward_frac
     trajectory_cfg["data_seed"] = data_seed
     trajectory_cfg["inpaint_ranges"] = trajectory_data[args.data_inpaint]
 
@@ -345,6 +348,15 @@ if __name__ == "__main__":
         subfolder = "-".join([subfolder, "sampling", args.data_sampling])
     if args.data_sampling == "stratified" and args.low_reward_neg_frac != 0.5:
         subfolder = "-".join([subfolder, "lowrew", str(args.low_reward_neg_frac)])
+    if args.data_sampling == "stratified" and args.pos_sampling == "stratified":
+        subfolder = "-".join(
+            [
+                subfolder,
+                "posstrat",
+                str(args.pos_cost_frac),
+                str(args.pos_reward_frac),
+            ]
+        )
     subfolder = "-".join(
         [subfolder, "cq", str(args.bc_safe_cost_quantile), "rq", str(args.bc_safe_reward_quantile)]
     )
