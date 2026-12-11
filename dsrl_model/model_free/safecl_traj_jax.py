@@ -438,6 +438,7 @@ def plot_weighted_trajectory_data(data_buffer, num_trajs, env_name, save_plot):
     # ax.set_title(f"Preference Plot ({env_name})", fontsize=10)
     # ax.legend()
     fig.savefig(save_plot, format="svg", dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
 
 @jax.jit

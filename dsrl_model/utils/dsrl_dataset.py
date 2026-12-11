@@ -557,6 +557,7 @@ def get_pos_neg_and_union_data(d4rl_data, config, save_dir=".", seed=0):
 
     os.makedirs(save_dir, exist_ok=True)
     fig.savefig(f"{save_dir}/sampled_dataset_{seed}.svg", bbox_inches="tight")
+    plt.close(fig)
 
     return pos_data, neg_data, union_data
 
