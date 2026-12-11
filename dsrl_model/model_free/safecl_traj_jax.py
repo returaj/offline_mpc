@@ -625,9 +625,13 @@ def embedding_grad_aux_fun(
     target_random_score = jnp.zeros(shape=(batch,), dtype=dtype)
 
     union_sink_mask = (target_union_score != 0).astype(dtype)
-    # confidence of each union segment: |union_weight| = lambda^k, k = number of
-    # weight decays when the segment entered its sink (constant, no gradient)
-    union_conf = jax.lax.stop_gradient(jnp.abs(target_union_weight))
+    # confidence of each union segment: |union_weight|^p = lambda^(p*k), k = number
+    # of weight decays when the segment entered its sink (constant, no gradient);
+    # the power p sharpens the confidence without changing the policy weights
+    union_conf = (
+        jax.lax.stop_gradient(jnp.abs(target_union_weight))
+        ** config.embd_union_conf_power
+    )
 
     # Batch X Horizon X embd_dim
     target_pos_z = curriculum_embedding_model.z(target_pos, training=False)
@@ -1097,6 +1101,8 @@ def main(args, cfg_env=None):
     config["embd_attention"] = args.embd_attention
     config["embd_union_balance"] = args.embd_union_balance
     config["embd_learn_union_conf_weight"] = args.embd_learn_union_conf_weight
+    config["embd_union_conf_power"] = args.embd_union_conf_power
+    assert config["embd_union_conf_power"] > 0.0, config["embd_union_conf_power"]
     # the confidence lambda^k exists only with weight decay; otherwise the union
     # weight is 1 - bimodality and the weighting would mean something else
     assert not (

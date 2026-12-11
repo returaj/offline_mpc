@@ -525,6 +525,15 @@ def single_agent_args():
             "identifications count less. Needs --use-weight-decay true",
         },
         {
+            "name": "--embd-union-conf-power",
+            "type": float,
+            "default": 1.0,
+            "help": "safecl_traj: power p on the union confidence used by "
+            "--embd-learn-union-conf-weight, c = |union_weight|^p = lmbda^(p*k); "
+            "p > 1 discounts late identifications more without changing lmbda, "
+            "so the policy weights are unchanged (default 1.0)",
+        },
+        {
             "name": "--embd-hard-neg-gamma",
             "type": float,
             "default": 0.0,
