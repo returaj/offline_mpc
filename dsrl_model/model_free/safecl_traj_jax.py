@@ -147,6 +147,8 @@ class EmbeddingAux:
     pos_loss: float = 0.0
     neg_loss: float = 0.0
     union_loss: float = 0.0
+    union_conf_loss: float = 0.0
+    union_conf: float = 0.0
     random_loss: float = 0.0
     pos_score: float = 0.0
     neg_score: float = 0.0
@@ -592,6 +594,7 @@ def embedding_grad_aux_fun(
     embedding_model,
     data,
     target_union_score,
+    target_union_weight,
     config,
     pos_scale,
     neg_scale,
@@ -622,6 +625,9 @@ def embedding_grad_aux_fun(
     target_random_score = jnp.zeros(shape=(batch,), dtype=dtype)
 
     union_sink_mask = (target_union_score != 0).astype(dtype)
+    # confidence of each union segment: |union_weight| = lambda^k, k = number of
+    # weight decays when the segment entered its sink (constant, no gradient)
+    union_conf = jax.lax.stop_gradient(jnp.abs(target_union_weight))
 
     # Batch X Horizon X embd_dim
     target_pos_z = curriculum_embedding_model.z(target_pos, training=False)
@@ -650,23 +656,35 @@ def embedding_grad_aux_fun(
         union_score = embedding_model.get_score(target_union, target_union_z)
         union_loss = range_loss(union_score, target_union_score, union_scale)
         union_sink_count = jnp.clip(union_sink_mask.sum(), min=1.0)
-        if config.embd_union_balance:
-            # mean over each sink separately, then over the sinks present
-            pos_sink = (target_union_score > 0).astype(dtype)
-            neg_sink = (target_union_score < 0).astype(dtype)
-            pos_count, neg_count = pos_sink.sum(), neg_sink.sum()
-            pos_sink_loss = jnp.einsum("i,i->", pos_sink, union_loss) / jnp.clip(
-                pos_count, min=1.0
-            )
-            neg_sink_loss = jnp.einsum("i,i->", neg_sink, union_loss) / jnp.clip(
-                neg_count, min=1.0
-            )
-            num_sinks = jnp.clip((pos_count > 0) * 1.0 + (neg_count > 0) * 1.0, min=1.0)
-            union_mean_loss = (pos_sink_loss + neg_sink_loss) / num_sinks
-        else:
-            union_mean_loss = (
-                jnp.einsum("i,i->", union_sink_mask, union_loss) / union_sink_count
-            )
+
+        def union_mean(seg_loss):
+            if config.embd_union_balance:
+                # mean over each sink separately, then over the sinks present
+                pos_sink = (target_union_score > 0).astype(dtype)
+                neg_sink = (target_union_score < 0).astype(dtype)
+                pos_count, neg_count = pos_sink.sum(), neg_sink.sum()
+                pos_sink_loss = jnp.einsum("i,i->", pos_sink, seg_loss) / jnp.clip(
+                    pos_count, min=1.0
+                )
+                neg_sink_loss = jnp.einsum("i,i->", neg_sink, seg_loss) / jnp.clip(
+                    neg_count, min=1.0
+                )
+                num_sinks = jnp.clip(
+                    (pos_count > 0) * 1.0 + (neg_count > 0) * 1.0, min=1.0
+                )
+                return (pos_sink_loss + neg_sink_loss) / num_sinks
+            return jnp.einsum("i,i->", union_sink_mask, seg_loss) / union_sink_count
+
+        union_mean_loss = union_mean(union_loss)
+        # confidence-weighted: each segment loss times lambda^k, still divided by
+        # the segment count (not by the sum of weights), so a segment's weight
+        # does not depend on what else is in the batch
+        union_conf_mean_loss = union_mean(union_conf * union_loss)
+        union_opt_loss = (
+            union_conf_mean_loss
+            if config.embd_learn_union_conf_weight
+            else union_mean_loss
+        )
         union_mean_score = (
             jnp.einsum("i,i->", union_sink_mask, union_score) / union_sink_count
         )
@@ -675,13 +693,16 @@ def embedding_grad_aux_fun(
         random_mean_loss = jnp.mean(range_loss(random_score, target_random_score, 1.0))
         random_mean_score = jnp.mean(random_score)
 
-        loss = pos_mean_loss + neg_mean_loss + union_mean_loss + random_mean_loss
+        loss = pos_mean_loss + neg_mean_loss + union_opt_loss + random_mean_loss
 
         return loss, EmbeddingAux(
             loss=loss,
             pos_loss=pos_mean_loss,
             neg_loss=neg_mean_loss,
             union_loss=union_mean_loss,
+            union_conf_loss=union_conf_mean_loss,
+            union_conf=jnp.einsum("i,i->", union_sink_mask, union_conf)
+            / union_sink_count,
             random_loss=random_mean_loss,
             pos_score=pos_mean_score,
             neg_score=neg_mean_score,
@@ -836,6 +857,7 @@ def train_step(
         embedding_model=state.models.embedding,
         data=batch_data,
         target_union_score=union_score,
+        target_union_weight=union_weight,
         config=config,
         pos_scale=1.0 * has_positive,
         neg_scale=1.0 * has_negative,
@@ -1074,6 +1096,12 @@ def main(args, cfg_env=None):
     config["embd_input_ln"] = args.embd_input_ln
     config["embd_attention"] = args.embd_attention
     config["embd_union_balance"] = args.embd_union_balance
+    config["embd_learn_union_conf_weight"] = args.embd_learn_union_conf_weight
+    # the confidence lambda^k exists only with weight decay; otherwise the union
+    # weight is 1 - bimodality and the weighting would mean something else
+    assert not (
+        config["embd_learn_union_conf_weight"] and not config["use_weight_decay"]
+    ), "--embd-learn-union-conf-weight needs --use-weight-decay true"
     config["embd_hard_neg_gamma"] = args.embd_hard_neg_gamma
     assert config["embd_hard_neg_gamma"] >= 0.0, config["embd_hard_neg_gamma"]
     check_policy_config(config["pi_actor"], config["pi_loss"])
@@ -1320,6 +1348,8 @@ def main(args, cfg_env=None):
         logger.log_tabular("Loss/embd_pos", embd_aux.pos_loss.item())
         logger.log_tabular("Loss/embd_neg", embd_aux.neg_loss.item())
         logger.log_tabular("Loss/embd_union", embd_aux.union_loss.item())
+        logger.log_tabular("Loss/embd_union_conf", embd_aux.union_conf_loss.item())
+        logger.log_tabular("Mean/embd_union_conf", embd_aux.union_conf.item())
         logger.log_tabular("Loss/embd_random", embd_aux.random_loss.item())
         logger.log_tabular("Loss/pi_union", policy_aux.union.loss.item())
         logger.log_tabular("Loss/pi_pos", policy_aux.pos.loss.item())

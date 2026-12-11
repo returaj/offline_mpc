@@ -441,7 +441,7 @@ def single_agent_args():
         {
             "name": "--use-weight-decay",
             "type": lambda x: bool(strtobool(x)),
-            "default": False,
+            "default": True,
             "help": "SafeCL whether to use weight decay or percentage based",
         },
         # ---- safecl_traj_jax options (defaults = original behaviour) ----
@@ -510,10 +510,19 @@ def single_agent_args():
         {
             "name": "--embd-union-balance",
             "type": lambda x: bool(strtobool(x)),
-            "default": False,
+            "default": True,
             "help": "safecl_traj: average the union embedding loss separately over the "
             "positive and negative sinks, then mean the two, so the larger sink does "
             "not dominate the self-training (default: one mean over all sinks)",
+        },
+        {
+            "name": "--embd-learn-union-conf-weight",
+            "type": lambda x: bool(strtobool(x)),
+            "default": False,
+            "help": "safecl_traj: weight each union sink segment's embedding loss by its "
+            "confidence |union_weight| = lmbda^k (k = weight decays when it entered the "
+            "sink), still divided by the segment count, so late low-confidence "
+            "identifications count less. Needs --use-weight-decay true",
         },
         {
             "name": "--embd-hard-neg-gamma",
