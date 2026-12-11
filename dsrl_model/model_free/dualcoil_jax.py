@@ -762,8 +762,8 @@ def main(args, dc_config, cfg_env=None):
     trajectory_cfg["data_sampling"] = args.data_sampling
     trajectory_cfg["low_reward_neg_frac"] = args.low_reward_neg_frac
     trajectory_cfg["pos_sampling"] = args.pos_sampling
-    trajectory_cfg["pos_cost_frac"] = args.pos_cost_frac
-    trajectory_cfg["pos_reward_frac"] = args.pos_reward_frac
+    trajectory_cfg["pos_cost_threshold"] = args.pos_cost_threshold
+    trajectory_cfg["pos_reward_threshold"] = args.pos_reward_threshold
     trajectory_cfg["data_seed"] = data_seed
     trajectory_cfg["inpaint_ranges"] = trajectory_data[args.data_inpaint]
 
@@ -1058,8 +1058,8 @@ if __name__ == "__main__":
             [
                 subfolder,
                 "posstrat",
-                str(args.pos_cost_frac),
-                str(args.pos_reward_frac),
+                str(args.pos_cost_threshold),
+                str(args.pos_reward_threshold),
             ]
         )
     relpath = "-".join([subfolder, relpath])

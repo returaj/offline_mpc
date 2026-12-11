@@ -228,8 +228,8 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
     Pools are the same as the legacy rule:
       preferred:     top 5% by reward among the lowest 5% by cost (pos_sampling
                      "top", default); with pos_sampling "stratified" the top
-                     pos_reward_frac (0.20) by reward among the lowest
-                     pos_cost_frac (0.10) by cost, one draw per reward bin
+                     pos_reward_threshold (0.20) by reward among the lowest
+                     pos_cost_threshold (0.10) by cost, one draw per reward bin
       non-preferred: two separate draws, a share low_reward_neg_frac (default
                      0.5) from the lowest 5% by reward and the rest from the
                      highest 10% by cost (a trajectory needs to be in only one
@@ -280,18 +280,18 @@ def get_full_stratified_pos_neg_and_union_data(d4rl_data, config):
         low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx])]
         pos_pool = low_cost_idx[int(0.95 * low_cost_idx.shape[0]) :]
     elif pos_sampling == "stratified":
-        # top pos_reward_frac by reward among the lowest pos_cost_frac by cost;
+        # top pos_reward_threshold by reward among the lowest pos_cost_threshold by cost;
         # drawn one per reward bin so the positives cover different behaviour
-        pos_cost_frac = config.get("pos_cost_frac", 0.10)
-        pos_reward_frac = config.get("pos_reward_frac", 0.20)
-        assert 0.0 < pos_cost_frac <= 1.0 and 0.0 < pos_reward_frac <= 1.0
+        pos_cost_threshold = config.get("pos_cost_threshold", 0.10)
+        pos_reward_threshold = config.get("pos_reward_threshold", 0.20)
+        assert 0.0 < pos_cost_threshold <= 1.0 and 0.0 < pos_reward_threshold <= 1.0
         # ties in cost (many zero-cost trajectories in some envs) are broken by
         # higher reward, so the low-cost set never drops a better safe trajectory
         by_cost = np.lexsort((-traj_reward, traj_cost))
-        low_cost_idx = by_cost[: int(pos_cost_frac * num_trajs)]
+        low_cost_idx = by_cost[: int(pos_cost_threshold * num_trajs)]
         low_cost_idx = low_cost_idx[np.argsort(traj_reward[low_cost_idx], kind="stable")]
         pos_pool = low_cost_idx[
-            int((1.0 - pos_reward_frac) * low_cost_idx.shape[0] + 1e-9) :
+            int((1.0 - pos_reward_threshold) * low_cost_idx.shape[0] + 1e-9) :
         ]
     else:
         raise ValueError(f"pos_sampling must be 'top' or 'stratified': {pos_sampling}")
