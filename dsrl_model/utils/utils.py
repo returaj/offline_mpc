@@ -386,9 +386,9 @@ def single_agent_args():
         {
             "name": "--pos-cost-threshold",
             "type": float,
-            "default": 0.10,
+            "default": 0.05,
             "help": "pos-sampling=stratified: preferred pool = lowest this fraction "
-            "of trajectories by cost (default 0.10)",
+            "of trajectories by cost (default 0.05)",
         },
         {
             "name": "--pos-reward-threshold",
