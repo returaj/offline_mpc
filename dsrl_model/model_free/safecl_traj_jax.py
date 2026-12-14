@@ -1318,6 +1318,11 @@ def main(args, cfg_env=None):
     logger = EpochLogger(log_dir=args.log_dir, seed=str(args.seed))
     logger.save_config(dict_args)
     logger.log("Start embedding, cost and bc_policy model training.")
+    
+    if config["normalize_observation"]:
+        logger.save_state(
+            state_dict={"mu_obs": mu_obs, "std_obs": std_obs}, dirname="norm"
+        )
 
     train_aux = TrainAux(
         weight=1.0,
@@ -1475,10 +1480,6 @@ def main(args, cfg_env=None):
     logger.nn_model_save(
         itr=steps, nn_model_saver_element=policy_model, prefix="bc_policy"
     )
-    if config["normalize_observation"]:
-        logger.save_state(
-            state_dict={"mu_obs": mu_obs, "std_obs": std_obs}, dirname="norm"
-        )
 
     plot_weighted_trajectory_data(
         data_buffer=data_buffer,
