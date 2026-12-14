@@ -164,9 +164,6 @@ class PolicyAux:
         weight: float = 0.0
         entropy: float = 0.0
         grad_norm: float = 0.0
-        # unweighted squared error of the deterministic (evaluated) action:
-        # mean over steps of ||a - mu(s)||^2; held-out on pos when not pi_pos_grad
-        act_err: float = 0.0
 
     pos: Value = Value()
     union: Value = Value()
@@ -778,19 +775,10 @@ def policy_grad_aux_fun(
         weight = scale * jax.lax.stop_gradient(weight)
 
         loss = (weight * traj_loss).mean()
-        # deterministic action as used in evaluation; a fixed key keeps the policy's
-        # rng stream untouched (the Gaussian mean does not depend on the key)
-        det_act = policy_model.action_w_key(
-            jax.random.PRNGKey(0), target_obs, deterministic=True
-        )
-        act_err = jax.lax.stop_gradient(
-            jnp.sum((det_act - target_act) ** 2, axis=-1).mean()
-        )
         return loss, PolicyAux.Value(
             loss=loss,
             weight=weight.mean(),
             entropy=-log_pi.mean(),
-            act_err=act_err,
         )
 
     def union_loss_fun(policy_model):
@@ -1403,8 +1391,6 @@ def main(args, cfg_env=None):
         logger.log_tabular("Mean/pi_union_entropy", policy_aux.union.entropy.item())
         logger.log_tabular("Mean/pi_pos_weight", policy_aux.pos.weight.item())
         logger.log_tabular("Mean/pi_pos_entropy", policy_aux.pos.entropy.item())
-        logger.log_tabular("Mean/pi_union_act_err", policy_aux.union.act_err.item())
-        logger.log_tabular("Mean/pi_pos_act_err", policy_aux.pos.act_err.item())
         logger.log_tabular("Mean/pi_baseline", policy_aux.pi_baseline.item())
         logger.log_tabular("Grad/pi_union_norm", policy_aux.union.grad_norm.item())
         logger.log_tabular("Grad/pi_pos_norm", policy_aux.pos.grad_norm.item())
