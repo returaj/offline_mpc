@@ -1435,7 +1435,8 @@ def main(args, cfg_env=None):
         )
         logger.dump_tabular()
 
-        if steps % config["save_freq"] == 0:
+        if steps % (10*config["save_freq"]) == 0:
+            # save plots after every 1e5 steps for later analysis
             plot_weighted_trajectory_data(
                 data_buffer=data_buffer,
                 num_trajs=args.num_union,
@@ -1448,6 +1449,7 @@ def main(args, cfg_env=None):
                 threshold=config["value_limit"] * train_aux.weight,
                 save_plot=f"{args.log_dir}/segment_share_dataset_{steps}_{args.seed}.svg",
             )
+        if steps % config["save_freq"] == 0:
             logger.nn_model_save(
                 itr=steps,
                 nn_model_saver_element=embedding_model,
