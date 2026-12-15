@@ -79,6 +79,68 @@ trajectory_data = {
     "cost_only": ((0.0, 1.0, 0.0, 0.5),),
 }
 
+# Best SafeCL hyper-parameters (keys are argparse dests). METHOD_HPARAMS applies to
+# every env, ENV_HPARAMS overrides it per env. A flag given on the command line
+# always wins. The labelled-set flags (--num-preferred, --num-non-preferred,
+# --num-union, --data-inpaint and the data-sampling flags) define the setting, not
+# the method, so they are not set here.
+METHOD_HPARAMS = {
+    "lr": 1e-5,
+    "batch_size": 64,
+    "train_horizon": 50,
+    "normalize_observation": True,
+    "lmbda": 0.99,
+    "value_weight_limit": 0.90,
+    "bc_weight_temp": 0.2,
+    "alpha": 2.5,
+    "policy_baseline_type": "traj_rank",
+    "pi_pos_grad": False,
+    "embedding_model_type": "constant_projection",
+    "embd_attention": "pref_attn",
+    "embd_union_balance": True,
+    "embd_size": 64,
+    "embd_freq": 500,
+    "use_weight_decay": True,
+    "preferred_label": 1.0,
+    "non_preferred_label": -1.0,
+}
+
+ENV_HPARAMS = {
+    # pos_3_neg_20, 3 seeds, cost over 800k-1M: 28 (T 0.1, alpha 4.0) vs 42 (T 0.2, alpha 2.5)
+    "AntRun": {"bc_weight_temp": 0.1, "alpha": 4.0},
+    # T 0.2, alpha 2.5; T 0.1 / alpha 4.0 gave no gain on CarCircle2
+    "CarCircle2": {},
+    "AntCircle": {},
+    "DroneRun": {},
+    # not yet tuned with this setup: method defaults
+    "DroneCircle": {},
+    "CarGoal1": {},
+    "PointCircle2": {},
+    "PointGoal1": {},
+    "SwimmerVelocity": {},
+    "AntVelocity": {},
+}
+
+
+def apply_best_hparams(args, argv=None):
+    """Set the best hyper-parameters of args.task on args, except those given on
+    the command line."""
+    argv = sys.argv[1:] if argv is None else argv
+    given = {a.split("=")[0] for a in argv if a.startswith("--")}
+    env_name = re.search(r"Offline(.*?)(?:Gymnasium)?-v[0-9]", args.task).group(1)
+    if env_name not in ENV_HPARAMS:
+        raise KeyError(f"no SafeCL hyper-parameters for {env_name}; add it to ENV_HPARAMS")
+    applied, from_cli = {}, {}
+    for key, value in {**METHOD_HPARAMS, **ENV_HPARAMS[env_name]}.items():
+        assert hasattr(args, key), f"unknown argument {key}"
+        if "--" + key.replace("_", "-") in given:
+            from_cli[key] = getattr(args, key)
+        else:
+            setattr(args, key, value)
+            applied[key] = value
+    print(f"[{env_name}] best hparams applied: {applied}; from command line: {from_cli}")
+    return args
+
 
 class Models(nnx.Module):
     def __init__(self, curriculum_embedding, embedding_target, embedding, policy):
@@ -1499,6 +1561,7 @@ def main(args, cfg_env=None):
 
 if __name__ == "__main__":
     args, cfg_env = single_agent_args()
+    args = apply_best_hparams(args)
     relpath = time.strftime("%Y-%m-%d-%H-%M-%S")
     subfolder = "-".join(["seed", str(args.seed).zfill(3)])
     if args.data_seed is not None:
