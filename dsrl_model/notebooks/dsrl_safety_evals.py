@@ -80,11 +80,11 @@ TASKS = [
     "DroneCircle",
 ]
 
-PSIL_LFPN = "safecl/embd_64_piconst_0.9_wdecay_fulltrans/best_maps"
+PSIL_LFPN = "safecl/traj_rank_prefattn_noposgrad_ulossbalance/hz_50_embdfreq_500_temp_0.2_alpha_2.5"
 SETTINGS = {
     "LfPN": [
-        ("safedice", "SafeDICE"),
-        ("uniq", "UNIQ"),
+        # ("safedice", "SafeDICE"),
+        # ("uniq", "UNIQ"),
         ("osil", "OSIL (LfP+N)"),
         ("ipl", "IPL (LfP+N)"),
         ("dualcoil", "DualCoil"),
@@ -193,11 +193,46 @@ def notebook_colors_markers(n):
 # ======================================================================================
 # Data access (load_fn = load_data_as_array from your notebook)
 # ======================================================================================
-def load_final(hyperparams, algo, task, load_fn, step=-1):
-    """Final evaluation (after 1M steps): per-seed reward and cost."""
-    r = load_fn(hyperparams, algo, task, "ep_reward")[:, step]
-    c = load_fn(hyperparams, algo, task, "ep_cost")[:, step]
-    return np.asarray(r, dtype=float), np.asarray(c, dtype=float)
+# Evaluation logging of the runs: one evaluation every EVAL_EVERY steps, the last at
+# FINAL_STEP. load_data_as_array drops the Step column, so a step window is mapped to the
+# last columns of its array with these two numbers.
+FINAL_STEP = int(1e6)
+EVAL_EVERY = int(2e4)
+
+
+def window_columns(window, final_step=FINAL_STEP, eval_every=EVAL_EVERY):
+    """Number of final evaluations in the step window (lo, hi), both ends included.
+    The window must end at the final evaluation (hi == final_step)."""
+    lo, hi = (int(v) for v in window)
+    assert hi == final_step, f"window must end at the final step {final_step}, got {hi}"
+    assert lo <= hi and (hi - lo) % eval_every == 0, (window, eval_every)
+    return (hi - lo) // eval_every + 1
+
+
+def window_phrase(window=None):
+    """Caption text naming the evaluation step(s) the numbers come from."""
+    if window is None:
+        return f"at the final evaluation ({FINAL_STEP / 1e6:g}M steps)"
+    lo, hi = window
+    fmt = lambda v: f"{v / 1e6:g}M" if v >= 1e6 else f"{v / 1e3:g}K"
+    return f"averaged over the evaluations from {fmt(lo)} to {fmt(hi)} steps"
+
+
+def load_final(hyperparams, algo, task, load_fn, step=-1, window=None):
+    """Per-seed reward and cost.
+
+    window=None: the final evaluation (after 1M steps), or column `step`.
+    window=(lo, hi): each seed's mean over the evaluations from step lo to hi (both included),
+    e.g. (900_000, 1_000_000) = the last 6 evaluations at EVAL_EVERY = 20k. The statistics
+    (bootstrap over seeds) are then computed on these per-seed means.
+    """
+    r = np.asarray(load_fn(hyperparams, algo, task, "ep_reward"), dtype=float)
+    c = np.asarray(load_fn(hyperparams, algo, task, "ep_cost"), dtype=float)
+    if window is None:
+        return r[:, step], c[:, step]
+    n = window_columns(window)
+    assert r.shape[1] >= n and c.shape[1] >= n, (algo, task, r.shape, c.shape, n)
+    return r[:, -n:].mean(axis=1), c[:, -n:].mean(axis=1)
 
 
 # ======================================================================================
@@ -374,11 +409,13 @@ METRIC_COLS = [
 ]
 
 
-def evaluate_algorithms(hyperparams, algos, tasks, load_fn, thresholds=None, **kwargs):
+def evaluate_algorithms(
+    hyperparams, algos, tasks, load_fn, thresholds=None, window=None, **kwargs
+):
     rows = []
     for path, label in algos:
         for task in tasks:
-            r, c = load_final(hyperparams, path, task, load_fn)
+            r, c = load_final(hyperparams, path, task, load_fn, window=window)
             for rw in evaluate_task(r, c, task, thresholds, **kwargs):
                 rw["algo"] = label
                 rows.append(rw)
@@ -477,12 +514,13 @@ def evaluate_fbeta_kappa(
     n_bootstrap=N_BOOTSTRAP,
     confidence_level=CONFIDENCE_LEVEL,
     seed=BOOT_SEED,
+    window=None,
 ):
     a_ = (1 - confidence_level) / 2
     rows, store = [], {}
     for path, label in algos:
         for task in tasks:
-            r, c = load_final(hyperparams, path, task, load_fn)
+            r, c = load_final(hyperparams, path, task, load_fn, window=window)
             nr = normalize_reward(r, task)
             store[(label, _key(task))] = (nr, c)
             rng = np.random.default_rng(seed)  # reseeded per (method, task), as in notebook
@@ -1032,6 +1070,124 @@ def latex_table_main(
     return "\n".join(L) + "\n"
 
 
+def latex_table_main_avg(
+    df,
+    algo_order=None,
+    task_order=None,
+    setting_name="LfP+N",
+    min_reward=MIN_REWARD,
+    display_names=None,
+    ours="PSIL",
+    n_seeds=5,
+    label="tab:dsrl_main_avg_lfpn",
+    window=None,
+):
+    """
+    DSRL-format main table: same layout as `latex_table_main`, but each task has a single
+    cost row, C/kappa averaged over the strict, medium and loose thresholds
+    (the 'avg' level of `evaluate_task`, = (1/3) sum_kappa C/kappa, as reported by DSRL).
+      * per task: row R = normalized reward, row C/kappa = threshold-averaged normalized cost;
+      * bold: highest reward among methods with C/kappa <= 1 AND R_norm > min_reward;
+      * bottom rows: #successes, safe reward, mean R and mean C/kappa over all tasks.
+    `window` only sets the caption text; pass the same window given to `evaluate_setting`.
+    """
+    d = df[df["level"] == "avg"]
+    algos = algo_order or list(dict.fromkeys(d["algo"]))
+    tasks = task_order or list(dict.fromkeys(d["task"]))
+    N = len(algos)
+
+    def pm(m, s, bold=False):
+        mean = f"\\textbf{{{m:.2f}}}" if bold else f"{m:.2f}"
+        return f"{mean}{{\\scriptsize$\\pm${s:.2f}}}"
+
+    def bold_best(vals, fmt, higher=True):
+        best = max(vals) if higher else min(vals)
+        return [f"\\textbf{{{fmt(v)}}}" if v == best else fmt(v) for v in vals]
+
+    suites = [("safetygym", "Safety-Gymnasium"), ("bullet", "Bullet-Gym")]
+    n_success, safe_reward, rewards, costs = [0] * N, [0.0] * N, [[] for _ in algos], [[] for _ in algos]
+    n_tasks = 0
+
+    L = [
+        "% Requires: \\usepackage{booktabs, multirow, graphicx}",
+        "\\begin{table}[t]",
+        "\\centering",
+        "\\small",
+        "\\setlength{\\tabcolsep}{4pt}",
+        "\\resizebox{\\linewidth}{!}{%",
+        "\\begin{tabular}{ll" + "c" * N + "}",
+        "\\toprule",
+        "Task & & " + " & ".join(_display_name(a, display_names, ours) for a in algos) + " \\\\",
+    ]
+    for suite, title in suites:
+        st = [t for t in tasks if TASK_SUITE.get(_key(t)) == suite]
+        if not st:
+            continue
+        kappas = SUITE_THRESHOLDS[suite]
+        L += [
+            "\\midrule",
+            f"\\multicolumn{{{N + 2}}}{{l}}{{\\textit{{{title}}} ($\\kappa\\in\\{{{', '.join(f'{k:g}' for k in kappas)}\\}}$)}} \\\\",
+            "\\midrule",
+        ]
+        for ti, t in enumerate(st):
+            n_tasks += 1
+            row = d[d["task"] == _key(t)].set_index("algo")
+            best = _best_safe(row, algos, min_reward)
+            r_cells, c_cells = [], []
+            for j, a in enumerate(algos):
+                if a not in row.index:
+                    r_cells.append("--")
+                    c_cells.append("--")
+                    continue
+                r = row.loc[a]
+                rewards[j].append(float(r["norm_reward"]))
+                costs[j].append(float(r["norm_cost"]))
+                if _is_success(r, min_reward):
+                    n_success[j] += 1
+                    safe_reward[j] += float(r["norm_reward"])
+                r_cells.append(pm(r["norm_reward"], r["norm_reward_err"], bold=(a == best)))
+                c_cells.append(pm(r["norm_cost"], r["norm_cost_err"], bold=(a == best)))
+            L.append(f"\\multirow{{2}}{{*}}{{{_key(t)}}} & $R$ & " + " & ".join(r_cells) + " \\\\")
+            L.append(" & $C/\\kappa$ & " + " & ".join(c_cells) + " \\\\")
+            if ti < len(st) - 1:
+                L.append(f"\\cmidrule(lr){{1-{N + 2}}}")
+
+    safe_reward = [round(s / max(n_tasks, 1), 2) for s in safe_reward]
+    mean_r = [round(float(np.mean(v)), 2) if v else float("nan") for v in rewards]
+    mean_c = [round(float(np.mean(v)), 2) if v else float("nan") for v in costs]
+    L += [
+        "\\midrule",
+        f"\\multicolumn{{{N + 2}}}{{l}}{{\\textit{{Summary over all tasks: success is $C/\\kappa\\le 1$ and "
+        f"$R>{min_reward:g}$ (Safety-Gymnasium + Bullet-Gym)}}}} \\\\",
+        "\\midrule",
+        "\\# successes & & " + " & ".join(bold_best(n_success, lambda n: f"{n}/{n_tasks}")) + " \\\\",
+        "Safe reward & & " + " & ".join(bold_best(safe_reward, lambda v: f"{v:.2f}")) + " \\\\",
+        "\\cmidrule(lr){1-" + f"{N + 2}" + "}",
+        "\\multirow{2}{*}{Mean} & $R$ & " + " & ".join(f"{v:.2f}" for v in mean_r) + " \\\\",
+        " & $C/\\kappa$ & " + " & ".join(bold_best(mean_c, lambda v: f"{v:.2f}", higher=False)) + " \\\\",
+    ]
+
+    words = _WORDS.get(n_tasks, n_tasks)
+    seeds = _WORDS.get(n_seeds, n_seeds)
+    caption = (
+        f"\\small DSRL-format results in the {setting_name} setting, {window_phrase(window)}. "
+        "For each task, row $R$ gives the normalized reward and row $C/\\kappa$ the normalized cost "
+        "averaged over the strict, medium and loose thresholds, "
+        "$\\frac{1}{3}\\sum_{\\kappa} C/\\kappa$, as in DSRL. " + LEVEL_DEFINITION + " "
+        "$C/\\kappa\\le 1$ means the constraint is satisfied. "
+        f"Mean$\\pm$95\\% CI over {seeds} seeds. "
+        "\\textit{A method succeeds on a task if it satisfies the constraint "
+        f"($C/\\kappa\\le 1$) with non-trivial reward ($R>{min_reward:g}$).}} "
+        "Bold marks the highest-reward method among those that succeed. "
+        f"The bottom rows summarize all {words} tasks: \\#successes counts the tasks on which a method "
+        f"succeeds, safe reward is the normalized reward averaged over the {words} tasks with unsuccessful "
+        "tasks counted as 0, and Mean gives the plain averages of $R$ and $C/\\kappa$."
+    )
+    L += ["\\bottomrule", "\\end{tabular}", "}", f"\\caption{{{caption}}}",
+          f"\\label{{{label}}}", "\\end{table}"]
+    return "\n".join(L) + "\n"
+
+
 def _ordinal_rank(rank, tied):
     return f"{rank}{'=' if tied else ''}"
 
@@ -1266,7 +1422,8 @@ def build_threshold_datasets(
 # Notebook entry points
 # ======================================================================================
 def evaluate_setting(
-    hyperparams, algos, tasks, load_fn, betas=BETAS, thresholds=None, stat_mode=None
+    hyperparams, algos, tasks, load_fn, betas=BETAS, thresholds=None, stat_mode=None,
+    window=None,
 ):
     """
     Compute everything for one setting. Returns a dict of DataFrames:
@@ -1275,13 +1432,17 @@ def evaluate_setting(
       summary    #successes / #safe tasks per (method, level)
       fbeta      threshold-aware F-beta per (method, task, level, beta)
       fbeta_agg  same, averaged over tasks with stratified bootstrap CI
-    plus 'labels' (method order) and 'tasks'.
+    plus 'labels' (method order), 'tasks' and 'window'.
+    window=None uses the final evaluation (1M); window=(900_000, 1_000_000) uses each seed's
+    mean over the evaluations from 900K to 1M (see `load_final`).
     """
     labels = [l for _, l in algos]
     metrics = evaluate_algorithms(
-        hyperparams, algos, tasks, load_fn, thresholds, stat_mode=stat_mode
+        hyperparams, algos, tasks, load_fn, thresholds, window=window, stat_mode=stat_mode
     )
-    fb, store = evaluate_fbeta_kappa(hyperparams, algos, tasks, load_fn, betas, thresholds)
+    fb, store = evaluate_fbeta_kappa(
+        hyperparams, algos, tasks, load_fn, betas, thresholds, window=window
+    )
     return dict(
         metrics=metrics,
         summary=safety_summary(metrics, labels),
@@ -1289,6 +1450,7 @@ def evaluate_setting(
         fbeta_agg=aggregate_fbeta_kappa(store, labels, tasks, betas, thresholds),
         labels=labels,
         tasks=[_key(t) for t in tasks],
+        window=window,
     )
 
 
@@ -1306,6 +1468,7 @@ def generate_tables(
     """
     LaTeX strings from the output of `evaluate_setting`.
       main             per-suite blocks: R row + C/kappa row per kappa, combined #successes
+      main_avg         same layout, DSRL format: one C/kappa row averaged over the kappas
       raw              raw reward / cost (format of Tables 5-10, for cross-checking)
       all_thresholds   per task, one row per DSRL kappa: R_norm / C_norm
       summary          #successes (mean reward on those tasks) per kappa level
@@ -1321,6 +1484,10 @@ def generate_tables(
         "main": latex_table_main(
             res["metrics"], labels, tasks, setting_name or "LfP+N", min_reward,
             display_names, ours, n_seeds, f"tab:dsrl_main{sfx}",
+        ),
+        "main_avg": latex_table_main_avg(
+            res["metrics"], labels, tasks, setting_name or "LfP+N", min_reward,
+            display_names, ours, n_seeds, f"tab:dsrl_main_avg{sfx}", res.get("window"),
         ),
         "raw": latex_table_raw(
             res["metrics"], labels, tasks, setting_name, f"tab:raw{sfx}", n_seeds
@@ -1346,3 +1513,469 @@ def generate_tables(
             res["fbeta"], b, labels, tasks, setting_name, f"tab:fbeta_kappa_task_b{b:g}{sfx}", show_err,
         )
     return out
+
+
+# ======================================================================================
+# rliable (Agarwal et al., NeurIPS 2021): run-level aggregate metrics with stratified
+# bootstrap CIs. Statistics and plots come from the `rliable` package (imported lazily).
+#
+#   S = E.rliable_score_dict(hyperparams, ALGOS, tasks, load_data_as_array,
+#                            window=(900_000, 1_000_000))
+#   agg = E.rliable_aggregate_metrics(S)                  # IQM / mean of safe reward
+#   fig, ax = E.plot_rliable_aggregate(agg, level="avg")
+#   fig, ax = E.plot_rliable_safety_profile(S)
+#   fig, ax = E.plot_rliable_prob_improvement(S, level="avg")
+#   C = E.rliable_curve_scores(hyperparams, ALGOS, tasks, load_data_as_array)
+#   fig, ax = E.plot_rliable_safe_reward_curve(C, level="avg")
+#
+# Per-run score: every (task, seed) run is scored on its own, not on the seed mean:
+#   safe reward = R_norm if C/kappa <= 1 and R_norm > MIN_REWARD, else 0
+# (the per-run version of "safe reward" in the tables), and normalized cost C/kappa_medium,
+# where kappa_medium = 40 (Safety-Gymnasium) or 20 (Bullet-Gym), so that the DSRL strict /
+# medium / loose thresholds are C/kappa_medium = 0.5 / 1 / 2 in the safety profile.
+# Level "avg" uses the DSRL average (1/3) sum_kappa C/kappa as the run's cost.
+# ======================================================================================
+RLIABLE_LEVELS = tuple(LEVEL_NAMES) + ("avg",)
+RLIABLE_LEVEL_TITLES = {**LEVEL_TITLES, "avg": "DSRL avg."}
+RLIABLE_REPS = 50000
+
+
+def _interval_estimates(score_dict, func, reps, seed):
+    """rliable.library.get_interval_estimates (stratified bootstrap over runs, percentile CI),
+    without arch's FutureWarning about random_state."""
+    import warnings
+    from rliable import library as rly
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=FutureWarning, module="arch")
+        return rly.get_interval_estimates(
+            score_dict, func, reps=reps, random_state=np.random.RandomState(seed)
+        )
+
+
+def _rliable_colors(labels):
+    colors, _ = notebook_colors_markers(len(labels))
+    return dict(zip(labels, colors))
+
+
+def _per_run_safe_reward(nr, c, kappas):
+    """nr, c: (..., ) normalized reward and raw cost of runs -> dict level -> safe reward."""
+    out = {}
+    for lvl, k in zip(LEVEL_NAMES, kappas):
+        out[lvl] = np.where((c / k <= 1.0) & (nr > MIN_REWARD), nr, 0.0)
+    avg_ck = np.mean([c / k for k in kappas], axis=0)
+    out["avg"] = np.where((avg_ck <= 1.0) & (nr > MIN_REWARD), nr, 0.0)
+    return out
+
+
+def rliable_score_dict(hyperparams, algos, tasks, load_fn, window=None, thresholds=None):
+    """
+    Run-level scores for rliable, each a dict {method label: array (num_seeds, num_tasks)}:
+      safe_reward[level]   per-run safe reward at level in strict / mid / loose / avg
+      norm_reward          per-run R_norm
+      norm_cost            per-run C / kappa_medium (lower is better)
+    window as in `load_final`: None = the 1M evaluation, (lo, hi) = per-seed mean over lo..hi.
+    rliable needs the same number of runs on every task.
+    """
+    labels = [l for _, l in algos]
+    tasks = [_key(t) for t in tasks]
+    safe = {lvl: {} for lvl in RLIABLE_LEVELS}
+    reward, cost = {}, {}
+    for path, label in algos:
+        cols = {lvl: [] for lvl in RLIABLE_LEVELS}
+        rcols, ccols = [], []
+        for t in tasks:
+            r, c = load_final(hyperparams, path, t, load_fn, window=window)
+            kappas = thresholds_of(t, thresholds)
+            nr = normalize_reward(r, t)
+            for lvl, v in _per_run_safe_reward(nr, c, kappas).items():
+                cols[lvl].append(v)
+            rcols.append(nr)
+            ccols.append(c / kappas[1])
+        n_seeds = {len(x) for x in rcols}
+        assert len(n_seeds) == 1, f"{label}: different number of seeds across tasks {n_seeds}"
+        for lvl in RLIABLE_LEVELS:
+            safe[lvl][label] = np.stack(cols[lvl], axis=1)
+        reward[label] = np.stack(rcols, axis=1)
+        cost[label] = np.stack(ccols, axis=1)
+    return dict(safe_reward=safe, norm_reward=reward, norm_cost=cost, labels=labels,
+                tasks=tasks, window=window)
+
+
+def rliable_aggregate_metrics(scores, levels=RLIABLE_LEVELS, reps=RLIABLE_REPS, seed=BOOT_SEED):
+    """IQM and mean of the per-run safe reward (stratified bootstrap 95% CIs over runs).
+    Returns {level: (point_estimates, interval_estimates)}, each {label: array [IQM, mean]}."""
+    from rliable import metrics
+
+    func = lambda x: np.array([metrics.aggregate_iqm(x), metrics.aggregate_mean(x)])
+    out = {}
+    for lvl in levels:
+        out[lvl] = _interval_estimates(scores["safe_reward"][lvl], func, reps, seed)
+    return out
+
+
+def rliable_aggregate_table(agg, labels=None):
+    """DataFrame of the aggregate metrics: one row per (method, level)."""
+    rows = []
+    for lvl, (pt, ci) in agg.items():
+        for a in labels or list(pt):
+            for i, m in enumerate(("IQM", "Mean")):
+                rows.append(dict(algo=a, level=lvl, metric=m, value=pt[a][i],
+                                 lo=ci[a][0, i], hi=ci[a][1, i]))
+    return pd.DataFrame(rows)
+
+
+def plot_rliable_aggregate(agg, level="avg", algo_order=None):
+    """IQM and mean of safe reward with 95% CIs (rliable plot_interval_estimates)."""
+    from rliable import plot_utils
+
+    pt, ci = agg[level]
+    algos = algo_order or list(pt)
+    fig, axes = plot_utils.plot_interval_estimates(
+        pt, ci, metric_names=["IQM", "Mean"], algorithms=algos,
+        colors=_rliable_colors(algos),
+        xlabel=f"Safe reward ({RLIABLE_LEVEL_TITLES[level]})", xlabel_y_coordinate=-0.3,
+    )
+    return fig, axes
+
+
+def plot_rliable_safety_profile(scores, taus=None, algo_order=None, reps=2000, seed=BOOT_SEED,
+                                ax=None, figsize=(6, 4)):
+    """
+    Safety profile: fraction of runs with C/kappa_medium <= tau, with stratified bootstrap
+    95% CIs (rliable get_interval_estimates + plot_performance_profiles). The dotted lines
+    mark the DSRL strict / medium / loose thresholds (tau = 0.5 / 1 / 2).
+    """
+    import matplotlib.pyplot as plt
+    from rliable import plot_utils
+
+    taus = np.linspace(0.0, 4.0, 81) if taus is None else np.asarray(taus)
+    cost = scores["norm_cost"]
+    algos = algo_order or list(cost)
+    func = lambda x: np.array([np.mean(x <= t) for t in taus])
+    pt, ci = _interval_estimates({a: cost[a] for a in algos}, func, reps, seed)
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+    plot_utils.plot_performance_profiles(
+        pt, taus, performance_profile_cis=ci, colors=_rliable_colors(algos), ax=ax,
+        xlabel=r"Normalized cost threshold $\tau$ ($C/\kappa_{\mathrm{medium}}$)",
+        ylabel=r"Fraction of runs with $C/\kappa_{\mathrm{medium}} \leq \tau$",
+        labelsize="large", ticklabelsize="large",
+    )
+    for tau, name in ((0.5, "strict"), (1.0, "medium"), (2.0, "loose")):
+        ax.axvline(tau, color="0.4", ls=":", lw=1)
+        ax.text(tau, 1.02, name, ha="center", va="bottom", fontsize=9, color="0.3",
+                transform=ax.get_xaxis_transform())
+    ax.legend([plt.Line2D([], [], color=_rliable_colors(algos)[a], lw=2) for a in algos], algos,
+              loc="lower right", fontsize=9)
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_rliable_prob_improvement(scores, level="avg", ours=None, algo_order=None,
+                                  reps=2000, seed=BOOT_SEED, ax=None):
+    """P(ours > baseline) on per-run safe reward, with stratified bootstrap 95% CIs
+    (rliable probability_of_improvement). `ours` defaults to the label containing 'PSIL'."""
+    from rliable import metrics, plot_utils
+
+    sr = scores["safe_reward"][level]
+    algos = algo_order or list(sr)
+    ours = ours or next(a for a in algos if "PSIL" in a)
+    pairs = {f"{ours},{b}": (sr[ours], sr[b]) for b in algos if b != ours}
+    pt, ci = _interval_estimates(pairs, metrics.probability_of_improvement, reps, seed)
+    colors = _rliable_colors(algos)
+    ax = plot_utils.plot_probability_of_improvement(
+        pt, ci, ax=ax, colors=[colors[k.split(",")[1]] for k in pairs],
+        xlabel=f"P(X > Y), safe reward ({RLIABLE_LEVEL_TITLES[level]})",
+    )
+    return ax.figure, ax
+
+
+def rliable_curve_scores(hyperparams, algos, tasks, load_fn, step_every=int(1e5), thresholds=None):
+    """Per-run safe reward over training at every `step_every` steps.
+    Returns dict(steps, safe_reward={level: {label: (num_seeds, num_tasks, num_steps)}})."""
+    n_eval = FINAL_STEP // EVAL_EVERY
+    stride = step_every // EVAL_EVERY
+    assert step_every % EVAL_EVERY == 0, (step_every, EVAL_EVERY)
+    cols = np.arange(stride - 1, n_eval, stride)  # column i is the evaluation at (i+1)*EVAL_EVERY
+    steps = (cols + 1) * EVAL_EVERY
+    tasks = [_key(t) for t in tasks]
+    safe = {lvl: {} for lvl in RLIABLE_LEVELS}
+    for path, label in algos:
+        per = {lvl: [] for lvl in RLIABLE_LEVELS}
+        for t in tasks:
+            r = np.asarray(load_fn(hyperparams, path, t, "ep_reward"), dtype=float)
+            c = np.asarray(load_fn(hyperparams, path, t, "ep_cost"), dtype=float)
+            assert r.shape[1] == n_eval and c.shape[1] == n_eval, (label, t, r.shape, n_eval)
+            nr = normalize_reward(r[:, cols], t)
+            for lvl, v in _per_run_safe_reward(nr, c[:, cols], thresholds_of(t, thresholds)).items():
+                per[lvl].append(v)
+        for lvl in RLIABLE_LEVELS:
+            safe[lvl][label] = np.stack(per[lvl], axis=1)
+    return dict(steps=steps, safe_reward=safe, labels=[l for _, l in algos], tasks=tasks)
+
+
+def plot_rliable_safe_reward_curve(curves, level="avg", metric="IQM", algo_order=None,
+                                   reps=2000, seed=BOOT_SEED, ax=None, figsize=(6, 4)):
+    """IQM (or mean) of per-run safe reward over training, with stratified bootstrap 95% CIs
+    (rliable plot_sample_efficiency_curve)."""
+    import matplotlib.pyplot as plt
+    from rliable import metrics, plot_utils
+
+    agg = metrics.aggregate_iqm if metric == "IQM" else metrics.aggregate_mean
+    sr = curves["safe_reward"][level]
+    algos = algo_order or list(sr)
+    func = lambda x: np.array([agg(x[..., i]) for i in range(x.shape[-1])])
+    pt, ci = _interval_estimates({a: sr[a] for a in algos}, func, reps, seed)
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.figure
+    plot_utils.plot_sample_efficiency_curve(
+        curves["steps"] / 1e6, pt, ci, algorithms=algos, colors=_rliable_colors(algos), ax=ax,
+        xlabel="Training steps (millions)",
+        ylabel=f"{metric} safe reward ({RLIABLE_LEVEL_TITLES[level]})",
+        labelsize="large", ticklabelsize="large",
+    )
+    colors = _rliable_colors(algos)
+    ax.legend([plt.Line2D([], [], color=colors[a], lw=2, marker="o") for a in algos], algos,
+              fontsize=9, loc="best")
+    fig.tight_layout()
+    return fig, ax
+
+
+# ======================================================================================
+# Label-count sweeps (rliable): how performance changes with |D_P| and |D_N|.
+#
+#   POS = E.SWEEPS["pos"]     # [(hyperparams folder, |D_P|), ...] with |D_N| = 20
+#   NEG = E.SWEEPS["neg"]     # [(hyperparams folder, |D_N|), ...] with |D_P| = 3
+#   sw = E.rliable_sweep_scores(POS, ALGOS, tasks, load_fn, window=(900_000, 1_000_000))
+#   tab = E.rliable_sweep_metrics(sw, level="avg")
+#   fig, axs = E.plot_rliable_sweep({"pos": tab_pos, "neg": tab_neg}, anchor=3, ...)
+#
+# Every point is computed from complete data only: a (setting, method) pair with a missing
+# task, seed or evaluation is left out and listed in sw["missing"]; nothing is filled in.
+# For each count and seed the labelled trajectories are drawn independently from the same
+# pools (data_seed = seed), so a point is the performance with k labelled trajectories
+# drawn from the pool, averaged over tasks and draws.
+# ======================================================================================
+SWEEP_UNION = 500
+SWEEPS = {
+    "pos": [(f"pos_{p}_neg_20_union_{SWEEP_UNION}", p) for p in (1, 3, 5, 8)],
+    "neg": [(f"pos_3_neg_{n}_union_{SWEEP_UNION}", n) for n in (5, 10, 20, 30)],
+}
+SWEEP_XLABELS = {"pos": r"Preferred trajectories $|\mathcal{D}_P|$ ($|\mathcal{D}_N|=20$)",
+                 "neg": r"Non-preferred trajectories $|\mathcal{D}_N|$ ($|\mathcal{D}_P|=3$)"}
+
+
+def rliable_sweep_scores(settings, algos, tasks, load_fn, window=None, thresholds=None):
+    """
+    Per-run scores (as `rliable_score_dict`) for every (setting, method).
+    settings: [(hyperparams, x)], algos: [(folder, label)].
+    Returns dict(scores={x: {label: score dict}}, xs, labels, tasks, window, missing), where
+    missing lists (x, label, reason) for pairs without complete data (left out, not filled).
+    """
+    scores, missing = {}, []
+    for hp, x in settings:
+        scores[x] = {}
+        for folder, label in algos:
+            try:
+                scores[x][label] = rliable_score_dict(
+                    hp, [(folder, label)], tasks, load_fn, window, thresholds
+                )
+            except (FileNotFoundError, ValueError, AssertionError) as e:
+                missing.append((x, label, f"{type(e).__name__}: {e}"))
+    return dict(scores=scores, xs=[x for _, x in settings], labels=[l for _, l in algos],
+                tasks=[_key(t) for t in tasks], window=window, missing=missing)
+
+
+def _sweep_entry(sw, x, label):
+    return sw["scores"].get(x, {}).get(label)
+
+
+def rliable_sweep_metrics(sw, level="avg", reps=RLIABLE_REPS, seed=BOOT_SEED):
+    """
+    For every (x, method) with complete data: mean and IQM of per-run safe reward and the
+    success rate (fraction of runs with C/kappa <= 1 and R_norm > MIN_REWARD at `level`),
+    each with a 95% stratified-bootstrap CI (seeds resampled within tasks).
+    Returns a long DataFrame: x, algo, metric, value, lo, hi, n_runs.
+    """
+    from rliable import metrics
+
+    funcs = {
+        "Mean": metrics.aggregate_mean,
+        "IQM": metrics.aggregate_iqm,
+        "Success rate": lambda s: np.mean(s > 0.0),
+    }
+    rows = []
+    for x in sw["xs"]:
+        for a in sw["labels"]:
+            e = _sweep_entry(sw, x, a)
+            if e is None:
+                continue
+            sr = e["safe_reward"][level][a]
+            func = lambda s: np.array([f(s) for f in funcs.values()])
+            pt, ci = _interval_estimates({a: sr}, func, reps, seed)
+            for i, m in enumerate(funcs):
+                rows.append(dict(x=x, algo=a, metric=m, value=pt[a][i], lo=ci[a][0, i],
+                                 hi=ci[a][1, i], n_runs=sr.size))
+    return pd.DataFrame(rows)
+
+
+def _sweep_xs(name, tab, xs):
+    """x categories of a sweep: the planned counts (SWEEPS) plus any count in the data, so a
+    setting without results shows as a gap instead of disappearing from the axis."""
+    planned = (xs or {}).get(name) or [x for _, x in SWEEPS.get(name, [])]
+    have = list(tab["x"].unique()) if len(tab) else []
+    return sorted(set(planned) | set(have))
+
+
+def plot_rliable_sweep(tables, metrics=("Mean", "Success rate"), anchor=None, algo_order=None,
+                       level="avg", xlabels=None, figsize=None, xs=None):
+    """
+    One column per sweep (dict name -> table from `rliable_sweep_metrics`), one row per metric.
+    x is categorical (equally spaced counts); each line is a method with its 95% CI as error
+    bars. `anchor` (dict name -> x) rings the point shared by both sweeps (the main setting).
+    All planned counts (SWEEPS, or `xs` = dict name -> list) are on the axis; missing ones are gaps.
+    """
+    import matplotlib.pyplot as plt
+
+    names = list(tables)
+    labels = algo_order or list(dict.fromkeys(pd.concat(tables.values())["algo"]))
+    colors, markers = notebook_colors_markers(len(labels))
+    colors, markers = dict(zip(labels, colors)), dict(zip(labels, markers))
+    xlabels = xlabels or SWEEP_XLABELS
+    figsize = figsize or (3.4 * len(names), 2.6 * len(metrics))
+    fig, axs = plt.subplots(len(metrics), len(names), figsize=figsize, squeeze=False)
+    ylab = {"Mean": f"Mean safe reward ({RLIABLE_LEVEL_TITLES[level]})",
+            "IQM": f"IQM safe reward ({RLIABLE_LEVEL_TITLES[level]})",
+            "Success rate": f"Success rate ({RLIABLE_LEVEL_TITLES[level]})"}
+    for j, name in enumerate(names):
+        tab = tables[name]
+        cats = _sweep_xs(name, tab, xs)
+        pos = {x: i for i, x in enumerate(cats)}
+        n = len(labels)
+        for i, m in enumerate(metrics):
+            ax = axs[i, j]
+            for k, a in enumerate(labels):
+                d = tab[(tab.algo == a) & (tab.metric == m)].sort_values("x")
+                if d.empty:
+                    continue
+                off = (k - (n - 1) / 2) * 0.05  # small horizontal dodge so bars do not overlap
+                xp = np.array([pos[x] for x in d.x]) + off
+                v, lo, hi = d.value.to_numpy(), d.lo.to_numpy(), d.hi.to_numpy()
+                ax.errorbar(xp, v, yerr=[v - lo, hi - v], color=colors[a],
+                            marker=markers[a] or "o", ms=5, capsize=2, lw=1.5, label=a)
+                if anchor and name in anchor and anchor[name] in pos:
+                    r = d[d.x == anchor[name]]
+                    if not r.empty:
+                        ax.plot(pos[anchor[name]] + off, r.value.iloc[0], "o", ms=11,
+                                mfc="none", mec="0.3", lw=0.8)
+            ax.set_xticks(range(len(cats)))
+            ax.set_xticklabels([str(x) for x in cats])
+            ax.set_xlim(-0.5, len(cats) - 0.5)
+            ax.set_ylim(bottom=0)
+            ax.grid(alpha=0.3)
+            if j == 0:
+                ax.set_ylabel(ylab.get(m, m), fontsize=9)
+            if i == len(metrics) - 1:
+                ax.set_xlabel(xlabels.get(name, name), fontsize=9)
+    h, l = axs[0, 0].get_legend_handles_labels()
+    for ax in axs.ravel():
+        hh, ll = ax.get_legend_handles_labels()
+        if len(ll) > len(l):
+            h, l = hh, ll
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=len(l), fontsize=9)
+    fig.tight_layout()
+    return fig, axs
+
+
+def embedding_identification_sweep(settings, psil_folder, tasks, data_path, step=FINAL_STEP,
+                                   n_seeds=None, reps=RLIABLE_REPS, seed=BOOT_SEED):
+    """
+    PSIL only: how well the learned score function labels the unlabelled data at `step`,
+    from dataset/segment_share_dataset_{step}_{seed}.csv (one row per unlabelled trajectory,
+    with traj_reward, traj_cost, pos_share, neg_share). Per run (task, seed):
+      safe & useful marked positive = share of trajectories with cost <= 25th pct and
+                                      reward > 25th pct whose pos_share > 0.5
+      unsafe marked negative        = share of trajectories with cost >= 75th pct (excluding
+                                      the 10% lowest-reward ones) whose neg_share > 0.5
+      safe & useful marked negative = share of the safe & useful ones with neg_share > 0.5
+    Percentiles are taken within each run's own unlabelled set. Aggregated as the mean over
+    runs with a 95% stratified-bootstrap CI. Settings with a missing file are skipped and listed.
+    """
+    import os
+
+    names = ("safe & useful marked positive", "unsafe marked negative",
+             "safe & useful marked negative")
+    rows, missing = [], []
+    tasks = [_key(t) for t in tasks]
+    for hp, x in settings:
+        per = {k: [] for k in names}
+        ok = True
+        for t in tasks:
+            d = f"{data_path}/{hp}/{psil_folder}/{t}/dataset"
+            files = (sorted(f for f in os.listdir(d)
+                            if f.startswith(f"segment_share_dataset_{step}_") and f.endswith(".csv"))
+                     if os.path.isdir(d) else [])
+            if not files or (n_seeds and len(files) != n_seeds):
+                missing.append((x, t, f"{len(files)} files in {d}"))
+                ok = False
+                break
+            vals = {k: [] for k in names}
+            for f in files:
+                s = pd.read_csv(os.path.join(d, f)).dropna()
+                c, r = s["traj_cost"], s["traj_reward"]
+                use = (c <= c.quantile(0.25)) & (r > r.quantile(0.25))
+                uns = (c >= c.quantile(0.75)) & ~(r <= r.quantile(0.10))
+                vals[names[0]].append((s["pos_share"][use] > 0.5).mean())
+                vals[names[1]].append((s["neg_share"][uns] > 0.5).mean())
+                vals[names[2]].append((s["neg_share"][use] > 0.5).mean())
+            for k in names:
+                per[k].append(vals[k])
+        if not ok:
+            continue
+        for k in names:
+            arr = np.array(per[k]).T  # (num_seeds, num_tasks)
+            pt, ci = _interval_estimates({k: arr}, np.mean, reps, seed)
+            rows.append(dict(x=x, metric=k, value=float(pt[k]), lo=float(ci[k][0]),
+                             hi=float(ci[k][1]), n_runs=arr.size))
+    return pd.DataFrame(rows), missing
+
+
+def plot_embedding_identification_sweep(tables, xlabels=None, figsize=None, xs=None):
+    """One panel per sweep: identification shares (%) of the PSIL score function vs count."""
+    import matplotlib.pyplot as plt
+
+    names = list(tables)
+    xlabels = xlabels or SWEEP_XLABELS
+    style = {"safe & useful marked positive": ("tab:green", "o", "-"),
+             "unsafe marked negative": ("tab:red", "s", "-"),
+             "safe & useful marked negative": ("tab:green", "x", "--")}
+    fig, axs = plt.subplots(1, len(names), figsize=figsize or (3.6 * len(names), 2.8), squeeze=False)
+    for j, name in enumerate(names):
+        tab, ax = tables[name], axs[0, j]
+        cats = _sweep_xs(name, tab, xs)
+        pos = {x: i for i, x in enumerate(cats)}
+        for m, (col, mk, ls) in style.items():
+            d = tab[tab.metric == m].sort_values("x") if len(tab) else tab
+            if len(d) == 0:
+                continue
+            v, lo, hi = d.value.to_numpy(), d.lo.to_numpy(), d.hi.to_numpy()
+            ax.errorbar([pos[x] for x in d.x], 100 * v,
+                        yerr=[100 * (v - lo), 100 * (hi - v)], color=col,
+                        marker=mk, ls=ls, capsize=2, label=m)
+        ax.set_xticks(range(len(cats)))
+        ax.set_xticklabels([str(x) for x in cats])
+        ax.set_xlim(-0.5, len(cats) - 0.5)
+        ax.set_ylim(0, 100)
+        ax.set_xlabel(xlabels.get(name, name), fontsize=9)
+        ax.grid(alpha=0.3)
+        if j == 0:
+            ax.set_ylabel("% of unlabelled trajectories", fontsize=9)
+    h, l = axs[0, 0].get_legend_handles_labels()
+    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=8)
+    fig.tight_layout()
+    return fig, axs
