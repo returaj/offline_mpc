@@ -1516,6 +1516,90 @@ def generate_tables(
 
 
 # ======================================================================================
+# Paper figure style (ICML two-column format)
+#
+# icml20xx.sty: \textwidth = 6.75in, \columnwidth = 3.25in (0.25in column gap); body text
+# is Times 10pt and captions 9pt. Figures are drawn at their final printed width, so
+# \includegraphics[width=\columnwidth] (or \textwidth for figure*) scales them by 1.0 and
+# the font sizes below are the sizes in the paper.
+#
+#   E.set_icml_style()                        # once, before plotting
+#   fig, ax = E.plot_rliable_safety_profile(S)   # column width by default
+#   E.save_paper_figure(fig, "figures/safety_profile.pdf")
+# ======================================================================================
+ICML_COLUMN_WIDTH = 3.25  # inches
+ICML_TEXT_WIDTH = 6.75  # inches
+PAPER_FONTSIZE = 8  # axis labels / titles; tick labels and legends are 1pt smaller
+PAPER_SERIF = ["Times New Roman", "Times", "Liberation Serif", "Nimbus Roman",
+               "TeX Gyre Termes", "DejaVu Serif"]
+
+
+def icml_rc(fontsize=PAPER_FONTSIZE):
+    """matplotlib rcParams for ICML figures: Times-like serif text, STIX (Times-like) math,
+    TrueType fonts embedded in the PDF (pdf.fonttype 42), thin lines sized for print."""
+    small = fontsize - 1
+    return {
+        "font.family": "serif",
+        "font.serif": PAPER_SERIF,
+        "mathtext.fontset": "stix",
+        "font.size": fontsize,
+        "axes.titlesize": fontsize,
+        "axes.labelsize": fontsize,
+        "figure.titlesize": fontsize,
+        "xtick.labelsize": small,
+        "ytick.labelsize": small,
+        "legend.fontsize": small,
+        "legend.title_fontsize": small,
+        "legend.frameon": False,
+        "legend.handlelength": 1.6,
+        "legend.columnspacing": 1.0,
+        "axes.linewidth": 0.6,
+        "grid.linewidth": 0.4,
+        "xtick.major.width": 0.6,
+        "ytick.major.width": 0.6,
+        "xtick.major.size": 2.5,
+        "ytick.major.size": 2.5,
+        "lines.linewidth": 1.2,
+        "lines.markersize": 3.5,
+        "errorbar.capsize": 1.5,
+        "figure.dpi": 150,
+        "savefig.dpi": 300,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "figure.constrained_layout.use": False,
+    }
+
+
+def set_icml_style(fontsize=PAPER_FONTSIZE):
+    """Apply `icml_rc` globally (call once at the top of the notebook)."""
+    import matplotlib
+
+    matplotlib.rcParams.update(icml_rc(fontsize))
+
+
+def _fs(key="axes.labelsize"):
+    """Current rc font size in points (resolves names such as 'large')."""
+    import matplotlib
+    from matplotlib.font_manager import FontProperties
+
+    return FontProperties(size=matplotlib.rcParams[key]).get_size_in_points()
+
+
+def save_paper_figure(fig, path, max_width=ICML_TEXT_WIDTH):
+    """Save at the figure's exact size (no tight-bbox cropping or growing), so its width in
+    the PDF is the width it was drawn at, and check that it fits the ICML text width."""
+    import os
+
+    w, h = fig.get_size_inches()
+    assert w <= max_width + 1e-6, f"figure is {w:.2f}in wide, the ICML limit is {max_width}in"
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    fig.savefig(path, bbox_inches=None)
+    print(f"saved {path}: {w:.2f} x {h:.2f} in")
+
+
+# ======================================================================================
 # rliable (Agarwal et al., NeurIPS 2021): run-level aggregate metrics with stratified
 # bootstrap CIs. Statistics and plots come from the `rliable` package (imported lazily).
 #
@@ -1625,26 +1709,60 @@ def rliable_aggregate_table(agg, labels=None):
     return pd.DataFrame(rows)
 
 
-def plot_rliable_aggregate(agg, level="avg", algo_order=None):
-    """IQM and mean of safe reward with 95% CIs (rliable plot_interval_estimates)."""
+def _thin_spines(ax):
+    """rliable draws spines at 4pt; use the rc width of the paper style (ticks are left as
+    rliable sets them)."""
+    import matplotlib
+
+    for sp in ax.spines.values():
+        sp.set_linewidth(matplotlib.rcParams["axes.linewidth"])
+
+
+def _paper_legend(fig, ax, handles, labels, ncol, own_fig):
+    """Legend above the axes, inside the figure (constrained layout keeps it on the page)."""
+    if own_fig:
+        fig.legend(handles, labels, loc="outside upper center", ncol=ncol)
+    else:
+        ax.legend(handles, labels, loc="best")
+
+
+def plot_rliable_aggregate(agg, level="avg", algo_order=None, width=ICML_COLUMN_WIDTH,
+                           height=None):
+    """IQM and mean of safe reward with 95% CIs (rliable plot_interval_estimates).
+    Drawn by rliable; afterwards only sizes, fonts and layout are changed for the page:
+    rliable's x-large / xx-large fonts become the rc sizes, its fig.text x-label becomes
+    fig.supxlabel, and constrained layout keeps the method names inside the figure."""
     from rliable import plot_utils
 
     pt, ci = agg[level]
     algos = algo_order or list(pt)
+    height = height or 0.22 * len(algos) + 0.55
     fig, axes = plot_utils.plot_interval_estimates(
         pt, ci, metric_names=["IQM", "Mean"], algorithms=algos,
-        colors=_rliable_colors(algos),
-        xlabel=f"Safe reward ({RLIABLE_LEVEL_TITLES[level]})", xlabel_y_coordinate=-0.3,
+        colors=_rliable_colors(algos), subfigure_width=width / 2,
+        row_height=height / len(algos), xlabel="",
     )
+    for t in list(fig.texts):  # rliable's x-label (empty here), placed with fig.text
+        t.remove()
+    fig.set_size_inches(width, height)
+    fig.set_layout_engine("constrained")
+    for ax in np.atleast_1d(axes):
+        ax.title.set_fontsize(_fs("axes.titlesize"))
+        ax.tick_params(axis="x", labelsize=_fs("xtick.labelsize"))
+        for lab in ax.get_yticklabels():
+            lab.set_fontsize(_fs("ytick.labelsize"))
+        _thin_spines(ax)
+    fig.supxlabel(f"Safe reward ({RLIABLE_LEVEL_TITLES[level]})", fontsize=_fs())
     return fig, axes
 
 
 def plot_rliable_safety_profile(scores, taus=None, algo_order=None, reps=2000, seed=BOOT_SEED,
-                                ax=None, figsize=(6, 4)):
+                                ax=None, figsize=None):
     """
     Safety profile: fraction of runs with C/kappa_medium <= tau, with stratified bootstrap
     95% CIs (rliable get_interval_estimates + plot_performance_profiles). The dotted lines
     mark the DSRL strict / medium / loose thresholds (tau = 0.5 / 1 / 2).
+    Default size: one ICML column.
     """
     import matplotlib.pyplot as plt
     from rliable import plot_utils
@@ -1654,30 +1772,37 @@ def plot_rliable_safety_profile(scores, taus=None, algo_order=None, reps=2000, s
     algos = algo_order or list(cost)
     func = lambda x: np.array([np.mean(x <= t) for t in taus])
     pt, ci = _interval_estimates({a: cost[a] for a in algos}, func, reps, seed)
-    if ax is None:
-        fig, ax = plt.subplots(figsize=figsize)
+    own_fig = ax is None
+    if own_fig:
+        fig, ax = plt.subplots(figsize=figsize or (ICML_COLUMN_WIDTH, 2.4), layout="constrained")
     else:
         fig = ax.figure
+    colors = _rliable_colors(algos)
     plot_utils.plot_performance_profiles(
-        pt, taus, performance_profile_cis=ci, colors=_rliable_colors(algos), ax=ax,
+        pt, taus, performance_profile_cis=ci, colors=colors, ax=ax,
         xlabel=r"Normalized cost threshold $\tau$ ($C/\kappa_{\mathrm{medium}}$)",
         ylabel=r"Fraction of runs with $C/\kappa_{\mathrm{medium}} \leq \tau$",
-        labelsize="large", ticklabelsize="large",
+        labelsize=_fs(), ticklabelsize=_fs("xtick.labelsize"),
     )
+    lw = plt.rcParams["lines.linewidth"]
+    for line in ax.get_lines():  # rliable draws every profile at 2.0pt
+        line.set_linewidth(lw)
+    _thin_spines(ax)
     for tau, name in ((0.5, "strict"), (1.0, "medium"), (2.0, "loose")):
-        ax.axvline(tau, color="0.4", ls=":", lw=1)
-        ax.text(tau, 1.02, name, ha="center", va="bottom", fontsize=9, color="0.3",
-                transform=ax.get_xaxis_transform())
-    ax.legend([plt.Line2D([], [], color=_rliable_colors(algos)[a], lw=2) for a in algos], algos,
-              loc="lower right", fontsize=9)
-    fig.tight_layout()
+        ax.axvline(tau, color="0.4", ls=":", lw=0.8)
+        ax.text(tau, 1.01, name, ha="center", va="bottom", fontsize=_fs("xtick.labelsize"),
+                color="0.3", transform=ax.get_xaxis_transform())
+    _paper_legend(fig, ax, [plt.Line2D([], [], color=colors[a], lw=lw) for a in algos], algos,
+                  ncol=3, own_fig=own_fig)
     return fig, ax
 
 
 def plot_rliable_prob_improvement(scores, level="avg", ours=None, algo_order=None,
-                                  reps=2000, seed=BOOT_SEED, ax=None):
+                                  reps=2000, seed=BOOT_SEED, ax=None, figsize=None):
     """P(ours > baseline) on per-run safe reward, with stratified bootstrap 95% CIs
-    (rliable probability_of_improvement). `ours` defaults to the label containing 'PSIL'."""
+    (rliable probability_of_improvement). `ours` defaults to the label containing 'PSIL'.
+    Default size: one ICML column."""
+    import matplotlib.pyplot as plt
     from rliable import metrics, plot_utils
 
     sr = scores["safe_reward"][level]
@@ -1686,10 +1811,23 @@ def plot_rliable_prob_improvement(scores, level="avg", ours=None, algo_order=Non
     pairs = {f"{ours},{b}": (sr[ours], sr[b]) for b in algos if b != ours}
     pt, ci = _interval_estimates(pairs, metrics.probability_of_improvement, reps, seed)
     colors = _rliable_colors(algos)
+    if ax is None:
+        _, ax = plt.subplots(figsize=figsize or (ICML_COLUMN_WIDTH, 0.25 * len(pairs) + 0.85),
+                             layout="constrained")
     ax = plot_utils.plot_probability_of_improvement(
         pt, ci, ax=ax, colors=[colors[k.split(",")[1]] for k in pairs],
         xlabel=f"P(X > Y), safe reward ({RLIABLE_LEVEL_TITLES[level]})",
+        labelsize=_fs(), ticklabelsize=_fs("ytick.labelsize"),
     )
+    # rliable places the "Algorithm X / Y" headers with set_label_coords, outside what the
+    # layout engine reserves (they get clipped); redraw them as axes text above each side.
+    for a in ax.figure.axes:
+        a.set_ylabel("")
+        _thin_spines(a)
+    ax.text(0.0, 1.02, "Algorithm X", transform=ax.transAxes, ha="right", va="bottom",
+            fontweight="bold", fontsize=_fs())
+    ax.text(1.0, 1.02, "Algorithm Y", transform=ax.transAxes, ha="left", va="bottom",
+            fontweight="bold", fontsize=_fs())
     return ax.figure, ax
 
 
@@ -1718,9 +1856,9 @@ def rliable_curve_scores(hyperparams, algos, tasks, load_fn, step_every=int(1e5)
 
 
 def plot_rliable_safe_reward_curve(curves, level="avg", metric="IQM", algo_order=None,
-                                   reps=2000, seed=BOOT_SEED, ax=None, figsize=(6, 4)):
+                                   reps=2000, seed=BOOT_SEED, ax=None, figsize=None):
     """IQM (or mean) of per-run safe reward over training, with stratified bootstrap 95% CIs
-    (rliable plot_sample_efficiency_curve)."""
+    (rliable plot_sample_efficiency_curve). Default size: one ICML column."""
     import matplotlib.pyplot as plt
     from rliable import metrics, plot_utils
 
@@ -1729,20 +1867,24 @@ def plot_rliable_safe_reward_curve(curves, level="avg", metric="IQM", algo_order
     algos = algo_order or list(sr)
     func = lambda x: np.array([agg(x[..., i]) for i in range(x.shape[-1])])
     pt, ci = _interval_estimates({a: sr[a] for a in algos}, func, reps, seed)
-    if ax is None:
-        fig, ax = plt.subplots(figsize=figsize)
+    own_fig = ax is None
+    if own_fig:
+        fig, ax = plt.subplots(figsize=figsize or (ICML_COLUMN_WIDTH, 2.4), layout="constrained")
     else:
         fig = ax.figure
+    lw = plt.rcParams["lines.linewidth"]
     plot_utils.plot_sample_efficiency_curve(
         curves["steps"] / 1e6, pt, ci, algorithms=algos, colors=_rliable_colors(algos), ax=ax,
         xlabel="Training steps (millions)",
         ylabel=f"{metric} safe reward ({RLIABLE_LEVEL_TITLES[level]})",
-        labelsize="large", ticklabelsize="large",
+        labelsize=_fs(), ticklabelsize=_fs("xtick.labelsize"), linewidth=lw,
     )
+    for line in ax.get_lines():
+        line.set_markersize(plt.rcParams["lines.markersize"])
+    _thin_spines(ax)
     colors = _rliable_colors(algos)
-    ax.legend([plt.Line2D([], [], color=colors[a], lw=2, marker="o") for a in algos], algos,
-              fontsize=9, loc="best")
-    fig.tight_layout()
+    _paper_legend(fig, ax, [plt.Line2D([], [], color=colors[a], lw=lw, marker="o")
+                            for a in algos], algos, ncol=3, own_fig=own_fig)
     return fig, ax
 
 
@@ -1768,6 +1910,9 @@ SWEEPS = {
 }
 SWEEP_XLABELS = {"pos": r"Preferred trajectories $|\mathcal{D}_P|$ ($|\mathcal{D}_N|=20$)",
                  "neg": r"Non-preferred trajectories $|\mathcal{D}_N|$ ($|\mathcal{D}_P|=3$)"}
+# for narrow panels (two panels in one ICML column)
+SWEEP_XLABELS_SHORT = {"pos": r"$|\mathcal{D}_P|$ ($|\mathcal{D}_N|=20$)",
+                       "neg": r"$|\mathcal{D}_N|$ ($|\mathcal{D}_P|=3$)"}
 
 
 def rliable_sweep_scores(settings, algos, tasks, load_fn, window=None, thresholds=None):
@@ -1847,8 +1992,9 @@ def plot_rliable_sweep(tables, metrics=("Mean", "Success rate"), anchor=None, al
     colors, markers = notebook_colors_markers(len(labels))
     colors, markers = dict(zip(labels, colors)), dict(zip(labels, markers))
     xlabels = xlabels or SWEEP_XLABELS
-    figsize = figsize or (3.4 * len(names), 2.6 * len(metrics))
-    fig, axs = plt.subplots(len(metrics), len(names), figsize=figsize, squeeze=False)
+    figsize = figsize or (ICML_TEXT_WIDTH, 1.6 * len(metrics) + 0.35)
+    fig, axs = plt.subplots(len(metrics), len(names), figsize=figsize, squeeze=False,
+                            layout="constrained")
     ylab = {"Mean": f"Mean safe reward ({RLIABLE_LEVEL_TITLES[level]})",
             "IQM": f"IQM safe reward ({RLIABLE_LEVEL_TITLES[level]})",
             "Success rate": f"Success rate ({RLIABLE_LEVEL_TITLES[level]})"}
@@ -1867,28 +2013,27 @@ def plot_rliable_sweep(tables, metrics=("Mean", "Success rate"), anchor=None, al
                 xp = np.array([pos[x] for x in d.x]) + off
                 v, lo, hi = d.value.to_numpy(), d.lo.to_numpy(), d.hi.to_numpy()
                 ax.errorbar(xp, v, yerr=[v - lo, hi - v], color=colors[a],
-                            marker=markers[a] or "o", ms=5, capsize=2, lw=1.5, label=a)
+                            marker=markers[a] or "o", label=a)
                 if anchor and name in anchor and anchor[name] in pos:
                     r = d[d.x == anchor[name]]
                     if not r.empty:
-                        ax.plot(pos[anchor[name]] + off, r.value.iloc[0], "o", ms=11,
-                                mfc="none", mec="0.3", lw=0.8)
+                        ax.plot(pos[anchor[name]] + off, r.value.iloc[0], "o", ms=8,
+                                mfc="none", mec="0.3", mew=0.6)
             ax.set_xticks(range(len(cats)))
             ax.set_xticklabels([str(x) for x in cats])
             ax.set_xlim(-0.5, len(cats) - 0.5)
             ax.set_ylim(bottom=0)
             ax.grid(alpha=0.3)
             if j == 0:
-                ax.set_ylabel(ylab.get(m, m), fontsize=9)
+                ax.set_ylabel(ylab.get(m, m))
             if i == len(metrics) - 1:
-                ax.set_xlabel(xlabels.get(name, name), fontsize=9)
+                ax.set_xlabel(xlabels.get(name, name))
     h, l = axs[0, 0].get_legend_handles_labels()
     for ax in axs.ravel():
         hh, ll = ax.get_legend_handles_labels()
         if len(ll) > len(l):
             h, l = hh, ll
-    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=len(l), fontsize=9)
-    fig.tight_layout()
+    fig.legend(h, l, loc="outside upper center", ncol=len(l))
     return fig, axs
 
 
@@ -1950,11 +2095,12 @@ def plot_embedding_identification_sweep(tables, xlabels=None, figsize=None, xs=N
     import matplotlib.pyplot as plt
 
     names = list(tables)
-    xlabels = xlabels or SWEEP_XLABELS
+    xlabels = xlabels or SWEEP_XLABELS_SHORT
     style = {"safe & useful marked positive": ("tab:green", "o", "-"),
              "unsafe marked negative": ("tab:red", "s", "-"),
              "safe & useful marked negative": ("tab:green", "x", "--")}
-    fig, axs = plt.subplots(1, len(names), figsize=figsize or (3.6 * len(names), 2.8), squeeze=False)
+    fig, axs = plt.subplots(1, len(names), figsize=figsize or (ICML_COLUMN_WIDTH, 2.3),
+                            squeeze=False, sharey=True, layout="constrained")
     for j, name in enumerate(names):
         tab, ax = tables[name], axs[0, j]
         cats = _sweep_xs(name, tab, xs)
@@ -1966,16 +2112,15 @@ def plot_embedding_identification_sweep(tables, xlabels=None, figsize=None, xs=N
             v, lo, hi = d.value.to_numpy(), d.lo.to_numpy(), d.hi.to_numpy()
             ax.errorbar([pos[x] for x in d.x], 100 * v,
                         yerr=[100 * (v - lo), 100 * (hi - v)], color=col,
-                        marker=mk, ls=ls, capsize=2, label=m)
+                        marker=mk, ls=ls, label=m)
         ax.set_xticks(range(len(cats)))
         ax.set_xticklabels([str(x) for x in cats])
         ax.set_xlim(-0.5, len(cats) - 0.5)
         ax.set_ylim(0, 100)
-        ax.set_xlabel(xlabels.get(name, name), fontsize=9)
+        ax.set_xlabel(xlabels.get(name, name))
         ax.grid(alpha=0.3)
         if j == 0:
-            ax.set_ylabel("% of unlabelled trajectories", fontsize=9)
+            ax.set_ylabel("% of unlabelled trajectories")
     h, l = axs[0, 0].get_legend_handles_labels()
-    fig.legend(h, l, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=8)
-    fig.tight_layout()
+    fig.legend(h, l, loc="outside upper center", ncol=1)
     return fig, axs
