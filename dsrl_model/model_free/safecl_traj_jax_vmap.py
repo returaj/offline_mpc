@@ -3,6 +3,9 @@ safecl_traj_jax_vmap.py -- several seeds of safecl_traj_jax.py in ONE process (j
 
     python -um dsrl_model.model_free.safecl_traj_jax_vmap <same flags as safecl_traj_jax> --seeds 0 1 2
 
+`--algo safecl_traj_jax_2` runs safecl_traj_jax_2.py instead: its own train_n_steps, build_seed,
+log_chunk, finish_seed and apply_best_hparams are used. Without --algo nothing changes.
+
 What is the same as running safecl_traj_jax.py once per seed:
   * every training computation: `train_n_steps` (and everything it calls) is imported from
     safecl_traj_jax.py and called unchanged, once per seed, through jax.vmap;
@@ -21,6 +24,7 @@ What differs:
   * timing: wall-clock time of every chunk is printed (the first chunk includes compilation).
 """
 import dataclasses
+import importlib
 import sys
 import time
 from copy import deepcopy
@@ -548,7 +552,7 @@ class SeedStack:
     # config fields that may differ between seeds; train_n_steps never reads them
     PER_SEED_CONFIG = {"data_seed"}
 
-    def __init__(self, seeds):
+    def __init__(self, seeds, train_n_steps=train_n_steps):
         self.seeds = seeds
         ref = seeds[0]
         self.config_data = ref.config_data
@@ -580,16 +584,17 @@ class SeedStack:
                      do_warmup, steps):
             # the original call, for one seed
             state = nnx.merge(graphdef, state_vars)
+            # positional: safecl_traj_jax_2 names do_warmup `warmup_done` (same argument order)
             out = train_n_steps(
-                state=state,
-                data_buffer=data_buffer,
-                train_aux=train_aux,
-                config=config_data,
-                has_positive=has_positive,
-                has_negative=has_negative,
-                do_warmup=do_warmup,
-                key=key,
-                steps=steps,
+                state,
+                data_buffer,
+                train_aux,
+                config_data,
+                has_positive,
+                has_negative,
+                do_warmup,
+                key,
+                steps,
             )
             return nnx.split(state)[1], out
 
@@ -615,9 +620,11 @@ class SeedStack:
         return out
 
 
-def main(args_list, cfg_env=None):
-    seeds = [build_seed(args, cfg_env) for args in args_list]
-    stack = SeedStack(seeds)
+def main(args_list, cfg_env=None, algo=None):
+    # module providing the per-seed functions; this one wraps safecl_traj_jax
+    algo = sys.modules[__name__] if algo is None else algo
+    seeds = [algo.build_seed(args, cfg_env) for args in args_list]
+    stack = SeedStack(seeds, train_n_steps=algo.train_n_steps)
     ref = seeds[0]
     n = len(seeds)
     print(f"[vmap] seeds {[sd.args.seed for sd in seeds]} in one process", flush=True)
@@ -647,7 +654,7 @@ def main(args_list, cfg_env=None):
         )
 
         for i, sd in enumerate(seeds):
-            log_chunk(
+            algo.log_chunk(
                 sd, steps, _take(train_aux, i), _take(sink_aux, i), _take(embd_aux, i),
                 _take(policy_aux, i), _take(data_aux, i), _take(data_buffer, i),
             )
@@ -656,7 +663,7 @@ def main(args_list, cfg_env=None):
             break
 
     for i, sd in enumerate(seeds):
-        finish_seed(sd, steps, _take(train_aux, i), _take(data_buffer, i))
+        algo.finish_seed(sd, steps, _take(train_aux, i), _take(data_buffer, i))
 
 
 def _pop_seeds(argv):
@@ -672,10 +679,27 @@ def _pop_seeds(argv):
     return argv[:i] + argv[j:], seeds
 
 
+def _pop_algo(argv):
+    """Remove `--algo name` from argv (not a flag of the original parser)."""
+    if "--algo" not in argv:
+        return argv, "safecl_traj_jax"
+    i = argv.index("--algo")
+    name = argv[i + 1] if i + 1 < len(argv) else None
+    assert name in ("safecl_traj_jax", "safecl_traj_jax_2"), f"unknown --algo {name}"
+    return argv[:i] + argv[i + 2 :], name
+
+
 if __name__ == "__main__":
+    sys.argv, algo_name = _pop_algo(sys.argv)
     sys.argv, seed_list = _pop_seeds(sys.argv)
+    if algo_name == "safecl_traj_jax":
+        algo_module = sys.modules[__name__]
+        algo_dir = os.path.basename(__file__).split(".")[0]
+    else:
+        algo_module = importlib.import_module(f"dsrl_model.model_free.{algo_name}")
+        algo_dir = f"{algo_name}_vmap"
     args, cfg_env = single_agent_args()
-    args = apply_best_hparams(args)
+    args = algo_module.apply_best_hparams(args)
     seed_list = seed_list if seed_list is not None else [args.seed]
     assert len(set(seed_list)) == len(seed_list), f"repeated seed in {seed_list}"
     base_log_dir = args.log_dir
@@ -705,8 +729,7 @@ if __name__ == "__main__":
                 ]
             )
         relpath = "-".join([subfolder, relpath])
-        algo = os.path.basename(__file__).split(".")[0]
-        args.log_dir = os.path.join(args.log_dir, args.experiment, args.task, algo, relpath)
+        args.log_dir = os.path.join(args.log_dir, args.experiment, args.task, algo_dir, relpath)
         args_list.append(args)
 
     run_dir = os.path.dirname(args_list[0].log_dir)
@@ -718,6 +741,6 @@ if __name__ == "__main__":
                 open(os.path.join(run_dir, f"vmap_seeds_{tag}_{timestamp}_error.log"), "w",
                      encoding="utf-8") as f_error:
             sys.stdout, sys.stderr = f_out, f_error
-            main(args_list, cfg_env)
+            main(args_list, cfg_env, algo_module)
     else:
-        main(args_list, cfg_env)
+        main(args_list, cfg_env, algo_module)

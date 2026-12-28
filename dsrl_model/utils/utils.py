@@ -566,6 +566,23 @@ def single_agent_args():
             "((1 + score) / 2) ** gamma, normalised to mean 1 over the batch, so "
             "segments that look preferred get more gradient; 0 disables it",
         },
+        # ---- safecl_traj_jax_2 options ----
+        {
+            "name": "--embd-random-loss",
+            "type": lambda x: bool(strtobool(x)),
+            "default": True,
+            "help": "safecl_traj_jax_2: train the embedding to score random mixtures of "
+            "union segments as 0; false removes this loss (its logged values are then 0)",
+        },
+        {
+            "name": "--embd-fixed-freq",
+            "type": int,
+            "default": None,
+            "help": "safecl_traj_jax_2: after warmup, update the target embedding (and "
+            "decay the preference weight by lmbda) every N steps. Default: the interval "
+            "is set by the bimodality of the union scores. The warmup interval is "
+            "the same in both cases",
+        },
     ]
     # Create argument parser
     parser = argparse.ArgumentParser(description="RL Policy")
