@@ -3,7 +3,7 @@ safecl_traj_jax_vmap.py -- several seeds of safecl_traj_jax.py in ONE process (j
 
     python -um dsrl_model.model_free.safecl_traj_jax_vmap <same flags as safecl_traj_jax> --seeds 0 1 2
 
-`--algo safecl_traj_jax_2` runs safecl_traj_jax_2.py instead: its own train_n_steps, build_seed,
+`--algo safecl_traj_jax_simple` runs safecl_traj_jax_simple.py instead: its own train_n_steps, build_seed,
 log_chunk, finish_seed and apply_best_hparams are used. Without --algo nothing changes.
 
 What is the same as running safecl_traj_jax.py once per seed:
@@ -584,7 +584,7 @@ class SeedStack:
                      do_warmup, steps):
             # the original call, for one seed
             state = nnx.merge(graphdef, state_vars)
-            # positional: safecl_traj_jax_2 names do_warmup `warmup_done` (same argument order)
+            # positional: safecl_traj_jax_simple names do_warmup `warmup_done` (same argument order)
             out = train_n_steps(
                 state,
                 data_buffer,
@@ -685,7 +685,7 @@ def _pop_algo(argv):
         return argv, "safecl_traj_jax"
     i = argv.index("--algo")
     name = argv[i + 1] if i + 1 < len(argv) else None
-    assert name in ("safecl_traj_jax", "safecl_traj_jax_2"), f"unknown --algo {name}"
+    assert name in ("safecl_traj_jax", "safecl_traj_jax_simple"), f"unknown --algo {name}"
     return argv[:i] + argv[i + 2 :], name
 
 
