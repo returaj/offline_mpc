@@ -329,6 +329,59 @@ def get_union_traj_score(data_buffer, num_trajs):
     return traj_score[jnp.clip(segment_ids, 0, num_trajs - 1)]
 
 
+@functools.partial(jax.jit, static_argnames=["horizon", "ep_len"])
+def get_segment_total(values, horizon, ep_len):
+    """Per union buffer index t: sum of values over the steps t .. t + horizon - 1 of the
+    same trajectory (cut at the end of the trajectory)."""
+    values = values.reshape(-1, ep_len)
+    padded = jnp.pad(values, ((0, 0), (0, horizon)))
+    total = jnp.cumsum(jnp.pad(padded, ((0, 0), (1, 0))), axis=1)
+    return (total[:, horizon : horizon + ep_len] - total[:, :ep_len]).reshape(-1)
+
+
+@functools.partial(jax.jit, static_argnames=["config"])
+def get_union_policy_weight(data_buffer, config):
+    """Policy weight W of every union buffer entry, from the stored preference weights.
+    Same formulas as in training. Before any weight is assigned every W is 1."""
+    weights = data_buffer.union_weight
+    traj_score = jnp.zeros_like(weights)
+    if config.pi_baseline_type == "traj_rank":
+        traj_score = get_union_traj_score(data_buffer, config.num_union_trajectories)
+
+    policy_weight = get_policy_weight(weights, traj_score, is_pos=False, config=config)
+    return jnp.where(jnp.any(weights != 0), policy_weight, jnp.ones_like(weights))
+
+
+def get_reweight_stats(data_buffer, config):
+    """How much the policy weights W change the expected cost / reward of a segment:
+
+        E_q[U] - E_p[U] = Cov_p(W, U) / E_p[W],    U = cost or reward of the H steps,
+
+    p: uniform over the union segments, q: p reweighted by W (see section 5.3 of
+    safecl_traj_jax_value.md). Only for logging: the true costs are not used in training.
+    """
+    weight = get_union_policy_weight(data_buffer, config)
+
+    valid = np.asarray(data_buffer.union_priorities) != 0
+    weight = np.asarray(weight, dtype=np.float64)[valid]
+    stats = {
+        # share of the segments that effectively counts (1: all equally)
+        "ess": weight.sum() ** 2 / (len(weight) * (weight**2).sum()),
+    }
+    for name, step_values in (
+        ("cost", data_buffer.union_cost),
+        ("reward", data_buffer.union_reward),
+    ):
+        total = get_segment_total(step_values, config.train_horizon, config.ep_len)
+        total = np.asarray(total, dtype=np.float64)[valid]
+        cov = np.mean((weight - weight.mean()) * (total - total.mean()))
+        scale = weight.std() * total.std()
+        stats[f"{name}_data"] = total.mean()
+        stats[f"{name}_change"] = cov / weight.mean()
+        stats[f"{name}_corr"] = cov / scale if scale > 1e-12 else 0.0
+    return stats
+
+
 def plot_segment_share(data_buffer, num_trajs, threshold, save_plot):
     """Diagnostic: is a trajectory's near-zero mean weight a mix of segments in
     both sinks (mixed) or segments in neither sink (neutral)?
@@ -1113,6 +1166,11 @@ def build_seed(args, cfg_env=None):
     if args.data_inpaint == "reward_only":
         config["nonpref_cost_scale"] = 0.0
 
+    # steps per trajectory in the replay buffer
+    config["ep_len"] = -(
+        -dsrl_infos.DEFAULT_MAX_EPISODE_STEPS[env_name] // config["action_repeat"]
+    )
+
     config_data = make_static_config_from_dict(name="State", d=config)()
 
     # evaluation environment
@@ -1374,6 +1432,10 @@ def log_chunk(
     logger.log_tabular("Cost/union_pos_sink", sink_aux.pos_sink_cost.item())
     logger.log_tabular("Cost/union_neg_sink", sink_aux.neg_sink_cost.item())
     logger.log_tabular("Cost/union_source", sink_aux.source_cost.item())
+
+    # true cost / reward of the union segments with and without the policy weights
+    for name, stat in get_reweight_stats(data_buffer, sd.config_data).items():
+        logger.log_tabular(f"Reweight/{name}", stat)
 
     logger.log_tabular(
         "Norm/embedding_model",

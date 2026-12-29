@@ -18,7 +18,7 @@ Notebook usage (each step is its own cell; nothing is saved to disk unless you d
     tables = E.generate_tables(res, setting_name=key)
     E.save_tex(tables["main"], "table_main.tex")
 
-    # 2b) sanity check: reproduces Tables 5-10 (raw reward / cost) exactly
+    # 2b) raw reward / cost per task
     print(E.latex_table_raw(res["metrics"]))
 
     # 3) figures -> (fig, axs)
@@ -26,22 +26,19 @@ Notebook usage (each step is its own cell; nothing is saved to disk unless you d
     fig, ax = E.plot_fbeta_kappa_aggregate(res["fbeta_agg"])
     fig, ax = E.plot_fbeta_kappa_per_task(res["fbeta"], level="strict")
 
-Statistics (why this version exists)
-------------------------------------
-Tables 5-10 of the paper come from the "Line/Bar Plot" cells of safecl_plotting.ipynb:
-`bootstrap_confidence_interval(data)` with `np.random.seed(0)` and `np.random.choice`, reseeded
-for every (method, task, metric), and the printed pair `m[-1], max(m[-1]-l[-1], u[-1]-m[-1])`.
-So those tables report
-    centre = mean of the 1,000 bootstrap means (final evaluation step)
-    spread = max one-sided half-width of the 95% percentile bootstrap CI   (NOT the std)
-and reward is normalized AFTER bootstrapping (clip + scale applied to m, l, u).
+Statistics
+----------
+Per-task tables (STAT_MODE = "std", default): plain mean +- standard deviation over seeds, with
+the n - 1 formula (STD_DDOF = 1). Reward is normalized (clip + scale) per seed.
+Aggregates over all tasks (rliable functions below): IQM and mean with 95% stratified bootstrap
+confidence intervals [low, high].
 
-The previous version of this module used the plain seed mean, per-seed clipping and np.std,
-which is why Tables 11-15 did not line up with Tables 5-10. With STAT_MODE = "notebook"
-(default) every number here is derived from exactly the same bootstrap as Tables 5-10:
-    R_norm   = clip-normalize(m_R)            +- max(m-l, u-m) of the normalized CI
-    C/kappa  = m_C / kappa                    +- halfwidth_C / kappa
-Set STAT_MODE = "std" to get plain mean +- std instead (then also regenerate Tables 5-10).
+STAT_MODE = "notebook" gives the older per-task statistics, printed by the "Line/Bar Plot" cells
+of safecl_plotting.ipynb and used in earlier versions of Tables 5-10 (np.random.seed(0),
+np.random.choice, reseeded for every method, task and metric):
+    centre = mean of the 1,000 bootstrap means
+    spread = max one-sided half-width of the 95% percentile bootstrap CI   (NOT the std)
+with reward normalized AFTER bootstrapping. Do not mix tables of the two modes in one paper.
 
 Definitions
 -----------
@@ -81,6 +78,18 @@ TASKS = [
 ]
 
 PSIL_LFPN = "safecl/traj_rank_prefattn_noposgrad_ulossbalance/hz_50_embdfreq_500_temp_0.2_alpha_2.5"
+# runs that were moved to another folder: (labelled-set setting, method folder) -> new folder
+MOVED_FOLDERS = {
+    ("pos_3_neg_20_union_500", PSIL_LFPN): "safecl/traj_rank_prefattn_noposgrad_ulossbalance/"
+    "sink_based/hz_50_sink_embdfreq_500_temp_0.2_alpha_2.5",
+}
+
+
+def run_folder(hyperparams, algo):
+    """Folder of a method below `hyperparams` on disk (see MOVED_FOLDERS)."""
+    return MOVED_FOLDERS.get((hyperparams, algo), algo)
+
+
 SETTINGS = {
     "LfPN": [
         # ("safedice", "SafeDICE"),
@@ -148,10 +157,10 @@ FALLBACK_REWARD_BOUNDS = {
 # R_norm must exceed this to count as a success / to be bolded (Appendix M.1 uses 0.1).
 MIN_REWARD = 0.1
 
-# "notebook": bootstrap mean +- 95% CI half-width, identical to Tables 5-10 (default)
-# "std":      plain seed mean +- std over seeds
-STAT_MODE = "notebook"
-STD_DDOF = 0  # used only for the *_std columns / STAT_MODE="std"
+# "std":      plain seed mean +- standard deviation over seeds (default)
+# "notebook": bootstrap mean +- 95% CI half-width (older per-task tables, see the docstring)
+STAT_MODE = "std"
+STD_DDOF = 1  # n - 1: standard deviation estimated from a few seeds
 
 N_BOOTSTRAP = 1000
 CONFIDENCE_LEVEL = 0.95
@@ -385,8 +394,8 @@ def evaluate_task(
     """Rows for each kappa level plus the DSRL 'avg' row (C/kappa averaged over thresholds).
 
     Columns used by the tables: norm_reward / norm_reward_err and norm_cost / norm_cost_err.
-    In "notebook" mode these are the bootstrap mean and CI half-width (= Tables 5-10 after
-    normalization); in "std" mode the plain mean and std over seeds.
+    In "std" mode these are the plain mean and standard deviation over seeds; in "notebook"
+    mode the bootstrap mean and CI half-width. Same for raw_reward / raw_cost and their _err.
     """
     stat_mode = stat_mode or STAT_MODE
     rewards, costs = np.asarray(rewards, float), np.asarray(costs, float)
@@ -396,7 +405,7 @@ def evaluate_task(
     # which reseeds with the same seed for every metric)
     idx = notebook_bootstrap_indices(len(rewards), n_bootstrap, seed)
 
-    # raw statistics (exactly the numbers of Tables 5-10)
+    # bootstrap statistics of the raw reward / cost
     raw_r = notebook_bootstrap(rewards, idx)
     raw_c = notebook_bootstrap(costs, idx)
 
@@ -406,8 +415,14 @@ def evaluate_task(
 
     if stat_mode == "notebook":
         r_centre, r_err = nr_m, halfwidth(nr_m, nr_lo, nr_hi)
+        raw_stats = (raw_r[0], halfwidth(*raw_r), raw_c[0], halfwidth(*raw_c))
     elif stat_mode == "std":
         r_centre, r_err = float(nr_seed.mean()), float(np.std(nr_seed, ddof=STD_DDOF))
+        raw_stats = tuple(
+            float(v)
+            for x in (rewards, costs)
+            for v in (x.mean(), np.std(x, ddof=STD_DDOF))
+        )
     else:
         raise ValueError(f"unknown stat_mode {stat_mode!r}")
 
@@ -440,10 +455,10 @@ def evaluate_task(
             norm_cost_lo=c_lo,
             norm_cost_hi=c_hi,
             norm_cost_std=float(np.std(nc_seed, ddof=STD_DDOF)),
-            raw_reward=raw_r[0],
-            raw_reward_err=halfwidth(*raw_r),
-            raw_cost=raw_c[0],
-            raw_cost_err=halfwidth(*raw_c),
+            raw_reward=raw_stats[0],
+            raw_reward_err=raw_stats[1],
+            raw_cost=raw_stats[2],
+            raw_cost_err=raw_stats[3],
             raw_cost_std=float(np.std(costs, ddof=STD_DDOF)),
             violation_rate=vr,
             safe=bool((c_hi if use_upper_ci else c_centre) <= 1.0),
@@ -661,7 +676,7 @@ def _spread_phrase(n_seeds=5, stat_mode=None):
             f"Values are bootstrap mean$\\pm$half-width of the 95\\% bootstrap confidence "
             f"interval over {seeds} ({N_BOOTSTRAP:,} resamples)."
         ).replace(",", "{,}", 1)
-    return f"Values are mean$\\pm$std over {seeds}."
+    return f"Values are mean$\\pm$standard deviation over {seeds}."
 
 
 def _pm(m, sd, show_err):
@@ -701,8 +716,7 @@ def latex_table_raw(
     label="tab:raw_reward_cost",
     n_seeds=5,
 ):
-    """Raw reward / cost per task (the format of Tables 5-10). Use this to cross-check that
-    the numbers below are derived from exactly the same statistics as the appendix tables."""
+    """Raw reward / cost per task (the format of Tables 5-10)."""
     d = df[df["level"] == LEVEL_NAMES[0]]
     algos = algo_order or list(dict.fromkeys(d["algo"]))
     tasks = task_order or list(dict.fromkeys(d["task"]))
@@ -732,7 +746,7 @@ def latex_table_raw(
             L.append("\\midrule")
     caption = (
         f"{setting_name + ': ' if setting_name else ''}raw reward and cost. "
-        + _spread_phrase(n_seeds, "notebook")
+        + _spread_phrase(n_seeds)
     )
     L += ["\\bottomrule", "\\end{tabular}", "}", f"\\caption{{{caption}}}",
           f"\\label{{{label}}}", "\\end{table}"]
@@ -1105,7 +1119,7 @@ def latex_table_main(
         "For each task, row $R$ gives the normalized reward and the rows below give the normalized cost "
         "$C/\\kappa$ at the strict, medium and loose thresholds. "
         "$C/\\kappa\\le 1$ means the constraint is satisfied. "
-        f"Mean$\\pm$95\\% CI over {seeds} seeds. "
+        + _spread_phrase(n_seeds) + " "
         "\\textit{A method succeeds on a task at a given threshold if it satisfies the constraint "
         f"($C/\\kappa\\le 1$) with non-trivial reward ($R>{min_reward:g}$); this excludes trivially safe "
         "policies that do not perform the task.} "
@@ -1229,7 +1243,7 @@ def latex_table_main_avg(
         "averaged over the strict, medium and loose thresholds, "
         "$\\frac{1}{3}\\sum_{\\kappa} C/\\kappa$, as in DSRL. " + LEVEL_DEFINITION + " "
         "$C/\\kappa\\le 1$ means the constraint is satisfied. "
-        f"Mean$\\pm$95\\% CI over {seeds} seeds. "
+        + _spread_phrase(n_seeds) + " "
         "\\textit{A method succeeds on a task if it satisfies the constraint "
         f"($C/\\kappa\\le 1$) with non-trivial reward ($R>{min_reward:g}$).}} "
         "Bold marks the highest-reward method among those that succeed. "
@@ -1535,7 +1549,7 @@ def generate_tables(
     LaTeX strings from the output of `evaluate_setting`.
       main             per-suite blocks: R row + C/kappa row per kappa, combined #successes
       main_avg         same layout, DSRL format: one C/kappa row averaged over the kappas
-      raw              raw reward / cost (format of Tables 5-10, for cross-checking)
+      raw              raw reward / cost (format of Tables 5-10)
       all_thresholds   per task, one row per DSRL kappa: R_norm / C_norm
       summary          #successes (mean reward on those tasks) per kappa level
       fbeta_kappa      aggregated threshold-aware F-beta per kappa level
@@ -1829,6 +1843,57 @@ def rliable_aggregate_table(agg, labels=None):
                 rows.append(dict(algo=a, level=lvl, metric=m, value=pt[a][i],
                                  lo=ci[a][0, i], hi=ci[a][1, i]))
     return pd.DataFrame(rows)
+
+
+def latex_rliable_aggregate_table(agg, labels=None, levels=("avg",), setting_name="LfP+N",
+                                  n_tasks=10, n_seeds=5, label="tab:rliable_aggregate",
+                                  display_names=None, ours="PSIL"):
+    """LaTeX table of `rliable_aggregate_metrics`: one row per method, IQM and mean of the
+    per-run safe reward with their 95% CI [low, high]; bold = highest value of a column."""
+    labels = labels or list(agg[levels[0]][0])
+    columns = [(lvl, i) for lvl in levels for i in range(2)]
+    best = {(lvl, i): max(round(agg[lvl][0][a][i], 2) for a in labels) for lvl, i in columns}
+
+    def cell(a, lvl, i):
+        (pt, ci), value = agg[lvl], f"{agg[lvl][0][a][i]:.2f}"
+        if round(pt[a][i], 2) == best[lvl, i]:
+            value = f"\\textbf{{{value}}}"
+        return f"{value} {{\\scriptsize[{ci[a][0, i]:.2f}, {ci[a][1, i]:.2f}]}}"
+
+    title = {**LEVEL_LABELS, "avg": "average"}
+    head = ["Method & " + " & ".join(["IQM & Mean"] * len(levels)) + " \\\\"]
+    if len(levels) > 1:
+        head.insert(0, " & " + " & ".join(
+            f"\\multicolumn{{2}}{{c}}{{{title[lvl]}}}" for lvl in levels) + " \\\\")
+        head.insert(1, "".join(
+            f"\\cmidrule(lr){{{2 * k + 2}-{2 * k + 3}}}" for k in range(len(levels))))
+    names = ", ".join(title[lvl] for lvl in levels)
+    caption = (
+        f"Safe reward over all tasks in the {setting_name} setting ({names} threshold"
+        f"{'s' if len(levels) > 1 else ''}). A run scores its normalized reward if it satisfies the "
+        f"constraint with $R>{MIN_REWARD:g}$, and 0 otherwise. IQM (interquartile mean) and mean over "
+        f"{n_tasks * n_seeds} runs ({n_tasks} tasks, {n_seeds} seeds), with 95\\% stratified "
+        "bootstrap confidence intervals in brackets. Bold: highest value."
+    )
+    L = [
+        "% Requires: \\usepackage{booktabs, graphicx}",
+        "\\begin{table}[t]",
+        "\\centering",
+        "\\small",
+        "\\begin{tabular}{l" + "c" * len(columns) + "}",
+        "\\toprule",
+        *head,
+        "\\midrule",
+        *(_display_name(a, display_names, ours) + " & "
+          + " & ".join(cell(a, *c) for c in columns) + " \\\\" for a in labels),
+        "\\bottomrule", "\\end{tabular}", f"\\caption{{{caption}}}",
+        f"\\label{{{label}}}", "\\end{table}",
+    ]
+    if len(columns) > 2:  # several levels: shrink to the text width
+        k = next(n for n, line in enumerate(L) if line.startswith("\\begin{tabular}"))
+        L.insert(k, "\\resizebox{\\linewidth}{!}{%")
+        L.insert(L.index("\\end{tabular}") + 1, "}")
+    return "\n".join(L) + "\n"
 
 
 def _thin_spines(ax):
@@ -2222,7 +2287,7 @@ def embedding_identification_sweep(settings, psil_folder, tasks, data_path, step
         per = {k: [] for k in names}
         ok = True
         for t in tasks:
-            d = f"{data_path}/{hp}/{psil_folder}/{t}/dataset"
+            d = f"{data_path}/{hp}/{run_folder(hp, psil_folder)}/{t}/dataset"
             files = (sorted(f for f in os.listdir(d)
                             if f.startswith(f"segment_share_dataset_{step}_") and f.endswith(".csv"))
                      if os.path.isdir(d) else [])

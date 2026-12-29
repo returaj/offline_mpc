@@ -257,6 +257,10 @@ With γ = 0.9, a step's own W_n makes up only about 10% of the sum, and about 65
 latest 10 starts. An action is thus partly judged by what happened before it, which is what
 `value` is meant to avoid.
 
+There is also a reading in which trajectory BC **is** right for `value`: treat the 50 actions as one
+large action. A_t is then the advantage of that whole large action, and all 50 steps share it. Section
+5.4 uses this reading.
+
 ### What single-step BC changes
 
 | | Trajectory BC (now) | Single-step BC |
@@ -297,7 +301,173 @@ $$L_\pi = \frac{1}{BH}\sum_t\sum_{j=0}^{H-1} \exp\big(\min(A_{t+j}/T,\ 5)\big)\;
    reuse the A of the last segment, which covers them. This removes the last two drawbacks in the
    table but not the noisier weights, so compare it with the default before switching.
 
-## 5. Practical notes
+## 5. Justification for the paper
+
+**Short answer.** Yes, there is a valid theory for the *form* of the loss: it is the exact solution of a
+KL-constrained improvement problem, projected onto the policy. It holds for all four types. It does
+**not** prove that the policy is safe. That needs one more condition, which can be measured (5.3).
+
+Assumptions throughout: the embedding, and so w, is frozen; the loss is the negative log-likelihood
+(the default, `--pi-loss nll`). Equation 4 of the paper uses a squared error, which is the same thing
+for a Gaussian policy with fixed variance. The paper's α is our T.
+
+### 5.1 Where the exponential weight comes from
+
+Let σ be a segment, p(σ) the distribution of segments in the union data, and f(σ) a bounded score. We
+look for a segment distribution q that scores higher but stays close to the data:
+
+$$\max_q\ \mathbb{E}_q[f(\sigma)] - T\,\mathrm{KL}(q\,\|\,p)
+\quad\Longrightarrow\quad
+q^*(\sigma) = \frac{p(\sigma)\,e^{f(\sigma)/T}}{\mathbb{E}_p[e^{f/T}]}$$
+
+*Proof.* The objective equals T log E_p[e^{f/T}] - T KL(q ‖ q*), which is largest at q = q*. ∎
+
+Staying close to p is what makes this suitable offline: q* never puts mass on segments outside the data.
+
+| Type | f(σ) | Reading |
+|---|---|---|
+| `constant` | w_t - α | α cancels in q* |
+| `traj_rank` | w_t + αT ρ_traj | two scores: segment and trajectory |
+| `later_mean` | w_t + αT ρ_t | two scores: segment and what follows |
+| `value` | A_t | score relative to the state |
+
+The cap at 5 replaces the capped part of f by min(·, 5T), which is still a bounded score.
+
+**Rank types: T and α have a clear meaning.** The product exp(w/T)·exp(αρ) solves
+
+$$\min_q\ \mathrm{KL}(q\,\|\,p)\quad\text{s.t.}\quad \mathbb{E}_q[w]\ge c_1,\quad \mathbb{E}_q[\rho]\ge c_2$$
+
+"Change the data as little as possible, while the average segment weight and the average rank reach
+c1 and c2." 1/T and α are the Lagrange multipliers of the two constraints. This explains why there are
+two factors and two hyperparameters.
+
+### 5.2 From q* to weighted BC with a discount
+
+Let p_π be the segment distribution when π picks the actions. The start state and the dynamics do not
+depend on π, so in KL(q* ‖ p_π) only the action terms do:
+
+$$\min_\pi \mathrm{KL}(q^*\|\,p_\pi)
+\iff \min_\pi\ \mathbb{E}_{p}\Big[e^{f/T}\sum_{j=0}^{H-1} -\log\pi(a_{t+j}|s_{t+j})\Big]$$
+
+This is our loss with γ = 1. **The discount** is the same projection with a random segment length:
+
+$$\sum_{j=0}^{H-1}\gamma^j \ell_{t+j} = \mathbb{E}_K\Big[\sum_{j=0}^{K}\ell_{t+j}\Big],
+\qquad P(K\ge j)=\gamma^j,\ \ K\le H-1$$
+
+So we match q* on the first K+1 steps of the segment, with K random. With γ = 0.9 and H = 50 the average
+length is 9.9 steps. This makes the argument of Appendix C.2 exact: a weight computed at t is trusted for
+about the next 10 steps.
+
+**What the policy becomes.** Let β(a|s) be the action distribution of the union data (steps counted with
+γ^j) and W̄(s,a) the average weight, also counted with γ^j, of the segments that contain (s,a). Without
+limits on the policy class, the minimiser is
+
+$$\pi^*(a|s) = \beta(a|s)\,\frac{\bar W(s,a)}{\mathbb{E}_{a'\sim\beta}[\bar W(s,a')]},
+\qquad
+\mathbb{E}_{\pi^*}[\bar W|s] = \frac{\mathbb{E}_\beta[\bar W^2|s]}{\mathbb{E}_\beta[\bar W|s]} \ \ge\ \mathbb{E}_\beta[\bar W|s]$$
+
+In **every state** the policy prefers actions with a higher average weight than the data does, and it
+only uses actions present in the data. A single Gaussian can only approximate this π*.
+
+### 5.3 When does this give safer behaviour?
+
+For any quantity U of a segment, for example U = -cost or U = reward:
+
+$$\mathbb{E}_{q^*}[U] - \mathbb{E}_p[U] = \frac{\mathrm{Cov}_p(W, U)}{\mathbb{E}_p[W]}$$
+
+*Proof.* E_{q*}[U] = E_p[WU] / E_p[W]. ∎
+
+**The reweighted data is safer exactly when the weight W is positively correlated with low cost.** This
+is an identity, not a bound. It applies to LfP, LfN and LfPN alike, and shows what the embedding has to
+deliver. W uses no cost labels; use the true costs only to report this covariance in the experiments.
+
+**Where to find it.** `safecl_traj_jax_value.py` computes this at every log step over all union segments
+(cost and reward summed over the H steps), using the same W as the training for each type:
+
+| Column in `progress*.csv` | Meaning |
+|---|---|
+| `Reweight/cost_data` | E_p[cost]: average cost of a segment in the union data |
+| `Reweight/cost_change` | E_{q*}[cost] - E_p[cost]; **negative means safer** |
+| `Reweight/cost_corr` | correlation of W and cost |
+| `Reweight/reward_...` | the same three for reward |
+| `Reweight/ess` | share of segments that effectively counts; near 0 means a few segments dominate |
+
+`safecl_traj_jax_simple.py` logs the same columns for `traj_rank` and `constant`. It is logged during training because the stored weights change all the time and are not saved in the
+checkpoints. During warmup W = 1 everywhere, so both changes are 0. The tables over tasks and seeds
+come from the command below. They use the same statistics as the main results: the mean over 900K-1M
+steps per seed, the bootstrap mean ± 95% CI half-width per task, and rliable's IQM and mean with a 95%
+stratified bootstrap CI over all tasks.
+
+```
+python dsrl_model/notebooks/reweight_table.py LfP=<dir> LfN=<dir> LfPN=<dir> --out table.csv
+```
+
+**From the data to the learned policy.** For per-step costs in [0, 1] and episodes of length L, if π
+differs from π* by ε in total variation, on average over the states π* visits, then
+
+$$|J_c(\pi) - J_c(\pi^*)| \le \varepsilon L^2$$
+
+This is the usual compounding error of BC. It compares π with π*, not with q*: rolling out π* need not
+reproduce the segments of q*, because π* can visit states in different proportions.
+
+### 5.4 Extra result for `value`
+
+**V is well defined.** With a frozen embedding, the update of V shrinks the distance between any two
+value functions by at least g^H = 0.605, because an expectile never enlarges differences. So there is a
+unique V to converge to (shown for finitely many states).
+
+**V(s) as a normaliser.** Applying 5.1 separately to each start state with score y gives the weight
+exp((y - V*(s))/T) with V*(s) = T log E[e^{y/T} | s]. The learned V is a stand-in for V*. With pure
+single-step BC and no cap, V(s) cancels and changes only how much each state counts, not the best action.
+
+**Policy improvement.** Treat the H actions as one large action u, executed as a whole, and let Q(s,u) be
+the value of doing u and then following the data. Assume deterministic dynamics, τ = 0.5 and mix = 0. Then
+y = Q(s,u), and W = exp((Q - V)/T) increases with Q, so
+
+$$\mathbb{E}_{u\sim q^*(\cdot|s)}[Q(s,u)] \ \ge\ V(s)\quad\text{for every } s$$
+
+By the standard policy improvement argument, the policy that plays such large actions collects at least as
+much discounted preference weight as the data policy.
+
+**Gap to the code:** we use τ = 0.7 and mix = 0.5, and a policy that picks one action at a time. The result
+motivates the method; it is not a guarantee for it.
+
+### 5.5 What cannot be claimed
+
+- **No safety guarantee.** Nothing bounds the cost below the limit. The weights are a learned stand-in for
+  preference, and 5.3 has to be checked by experiment.
+- **Luck.** exp favours variable outcomes: with Gaussian noise of standard deviation 0.2 in f and T = 0.2,
+  the average weight rises by a factor of 1.65 with no real gain. In random environments a lucky segment
+  can look like a good action. The argument is cleanest for (nearly) deterministic dynamics.
+- **Moving weights.** The embedding changes during training. The theory describes each frozen stage.
+- **The rank is a design choice.** The theory accepts any f. It does not say that ρ_traj or ρ_t is the
+  best one; that is for the ablation.
+- **Not a new principle.** Exponentially weighted BC from a KL constraint is known (REPS, MARWIL, AWR,
+  AWAC, IQL). What is ours is where f comes from (weights propagated from few labels, no reward or cost)
+  and the two-constraint form with the trajectory rank.
+
+### 5.6 How to use it in the paper
+
+1. **Section 4.2:** state the two-constraint problem of 5.1, then the loss as its projection (5.2).
+2. **Appendix:** the short proofs, and the random-length identity in place of the informal argument in C.2.
+3. **Experiments:** report Cov(W, -cost) and Cov(W, reward), or the change they imply, per task and for
+   LfP, LfN and LfPN. This is the evidence that links the theory to safety.
+
+Draft text for Section 4.2, for `traj_rank`:
+
+> We seek the segment distribution closest to the unlabeled data whose expected preference-weight and
+> expected trajectory rank exceed given levels. The solution reweights each segment by
+> $\exp(w/T)\exp(\alpha\rho)$, where $1/T$ and $\alpha$ are the multipliers of the two constraints.
+> Projecting this distribution onto the policy class gives a weighted behavior cloning objective. The
+> reweighted data has lower expected cost than the original data if and only if the weights are negatively
+> correlated with cost, which we verify empirically.
+
+Related work, listed from memory, so check each entry before citing: REPS (Peters et al., 2010); MARWIL
+(Wang et al., 2018); AWR (Peng et al., 2019); AWAC (Nair et al., 2020); IQL (Kostrikov et al., 2022);
+expectiles (Newey and Powell, 1987); BC compounding error (Ross and Bagnell, 2010); limits of
+outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022; Paster et al., 2022).
+
+## 6. Practical notes
 
 - **Labelled positives.** Their weight uses w = 1 and ρ = 1 (`value`: A = 1). By default they are
   **only logged**; the policy trains on them only with `--pi-pos-grad`.

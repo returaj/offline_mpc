@@ -400,6 +400,97 @@ def get_later_rank(data_buffer, later_mean, idx):
     return 2.0 * (lower + 0.5 * equal) / jnp.clip(valid.sum(), min=1.0) - 1.0
 
 
+@functools.partial(jax.jit, static_argnames=["horizon", "ep_len"])
+def get_segment_total(values, horizon, ep_len):
+    """Per union buffer index t: sum of values over the steps t .. t + horizon - 1 of the
+    same trajectory (cut at the end of the trajectory)."""
+    values = values.reshape(-1, ep_len)
+    padded = jnp.pad(values, ((0, 0), (0, horizon)))
+    total = jnp.cumsum(jnp.pad(padded, ((0, 0), (1, 0))), axis=1)
+    return (total[:, horizon : horizon + ep_len] - total[:, :ep_len]).reshape(-1)
+
+
+@functools.partial(jax.jit, static_argnames=["config"])
+def get_union_policy_weight(data_buffer, value, next_value, config):
+    """Policy weight W of every union buffer entry, from the stored preference weights.
+    Same formulas as in training. value / next_value: V(s) and V_target(s) of every
+    entry, used only by 'value'. Before any weight is assigned every W is 1."""
+    weights = data_buffer.union_weight
+    priorities = data_buffer.union_priorities
+    kind = config.pi_baseline_type
+
+    traj_score = jnp.zeros_like(weights)
+    if kind == "traj_rank":
+        traj_score = get_union_traj_score(data_buffer, config.num_union_trajectories)
+    elif kind == "later_mean":
+        # get_later_rank for all entries at once: binary search in the sorted reference
+        later_mean = get_later_mean(data_buffer, config.ep_len)
+        valid = priorities[::RANK_STRIDE] != 0
+        ref = jnp.sort(jnp.where(valid, later_mean[::RANK_STRIDE], jnp.inf))
+        lower = jnp.searchsorted(ref, later_mean, side="left")
+        lower_equal = jnp.searchsorted(ref, later_mean, side="right")
+        n_ref = jnp.clip(valid.sum(), min=1)
+        traj_score = (lower + lower_equal) / n_ref - 1.0
+    elif kind == "value":
+        mix, horizon = config.value_traj_mix, config.train_horizon
+        reward = (1.0 - mix) * weights + mix * get_later_mean(
+            data_buffer, config.ep_len
+        )
+        next_idxs = jnp.clip(
+            jnp.arange(len(weights)) + horizon, max=len(weights) - 1
+        )
+        discount = (priorities[next_idxs] != 0) * config.value_gamma**horizon
+        target = (1.0 - discount) * reward + discount * jnp.clip(
+            next_value[next_idxs], -1.0, 1.0
+        )
+        traj_score = target - value
+
+    policy_weight = get_policy_weight(weights, traj_score, is_pos=False, config=config)
+    return jnp.where(jnp.any(weights != 0), policy_weight, jnp.ones_like(weights))
+
+
+@nnx.jit
+def get_all_values(value_model, obs):
+    """V of every row of obs, in blocks to limit the memory."""
+    return jax.lax.map(value_model, obs, batch_size=4096)
+
+
+def get_reweight_stats(state, data_buffer, config):
+    """How much the policy weights W change the expected cost / reward of a segment:
+
+        E_q[U] - E_p[U] = Cov_p(W, U) / E_p[W],    U = cost or reward of the H steps,
+
+    p: uniform over the union segments, q: p reweighted by W (see section 5.3 of
+    safecl_traj_jax_value.md). Only for logging: the true costs are not used in training.
+    """
+    value = next_value = None
+    if config.pi_baseline_type == "value":
+        # union_obs has one entry more than the other arrays
+        obs = data_buffer.union_obs[: len(data_buffer.union_weight)]
+        value = get_all_values(state.models.value, obs)
+        next_value = get_all_values(state.models.value_target, obs)
+    weight = get_union_policy_weight(data_buffer, value, next_value, config)
+
+    valid = np.asarray(data_buffer.union_priorities) != 0
+    weight = np.asarray(weight, dtype=np.float64)[valid]
+    stats = {
+        # share of the segments that effectively counts (1: all equally)
+        "ess": weight.sum() ** 2 / (len(weight) * (weight**2).sum()),
+    }
+    for name, step_values in (
+        ("cost", data_buffer.union_cost),
+        ("reward", data_buffer.union_reward),
+    ):
+        total = get_segment_total(step_values, config.train_horizon, config.ep_len)
+        total = np.asarray(total, dtype=np.float64)[valid]
+        cov = np.mean((weight - weight.mean()) * (total - total.mean()))
+        scale = weight.std() * total.std()
+        stats[f"{name}_data"] = total.mean()
+        stats[f"{name}_change"] = cov / weight.mean()
+        stats[f"{name}_corr"] = cov / scale if scale > 1e-12 else 0.0
+    return stats
+
+
 def plot_segment_share(data_buffer, num_trajs, threshold, save_plot):
     """Diagnostic: is a trajectory's near-zero mean weight a mix of segments in
     both sinks (mixed) or segments in neither sink (neutral)?
@@ -1565,6 +1656,12 @@ def log_chunk(
     logger.log_tabular("Cost/union_pos_sink", sink_aux.pos_sink_cost.item())
     logger.log_tabular("Cost/union_neg_sink", sink_aux.neg_sink_cost.item())
     logger.log_tabular("Cost/union_source", sink_aux.source_cost.item())
+
+    # true cost / reward of the union segments with and without the policy weights
+    for name, stat in get_reweight_stats(
+        sd.state, data_buffer, sd.config_data
+    ).items():
+        logger.log_tabular(f"Reweight/{name}", stat)
 
     logger.log_tabular(
         "Norm/embedding_model",
