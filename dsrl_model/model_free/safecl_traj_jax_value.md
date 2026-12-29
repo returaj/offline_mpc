@@ -107,9 +107,18 @@ $$\text{lower}_t = \#\{m\in R : m < m_t\},\qquad \text{equal}_t = \#\{m\in R : m
 
 $$\rho_t = 2\,\frac{\text{lower}_t + \tfrac12\,\text{equal}_t}{|R|} - 1$$
 
-R is every 7th entry of the union buffer that starts a segment. Comparing with all of them (over
-200,000 for the larger tasks) at every step would be slow. So ρ_t is a close estimate of the full
-rank, not the exact one. As before, ρ = 0 for all segments before any weight is assigned.
+**`RANK_STRIDE = 7`** sets the size of R: it is every 7th entry of the union buffer, keeping only
+entries that start a segment. It is there for speed only. With 500 trajectories of 500 steps the
+buffer has 250,000 entries, and every segment of the batch would be compared with all of them at
+every training step; with a stride of 7 it is about 36,000. So ρ_t is a close estimate of the full
+rank, not the exact one.
+
+Why 7 and not 10: trajectories lie one after the other in the buffer, each with a fixed length such as
+200, 300 or 500. A stride of 10 divides these lengths, so R would only ever contain steps 0, 10, 20, ...
+of each trajectory. 7 does not divide them, so R covers all time steps across the trajectories.
+`RANK_STRIDE = 1` gives the exact rank but is slower. Only `later_mean` uses it.
+
+As before, ρ = 0 for all segments before any weight is assigned.
 
 *Example (section 3, with all 12 segments as R):* the last segment of X has m = 0.8, the largest
 value. So lower = 11, equal = 1 (itself) and ρ = 2 × 11.5/12 - 1 = 0.92.
