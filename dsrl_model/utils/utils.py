@@ -568,11 +568,13 @@ def single_agent_args():
         },
         # ---- safecl_traj_jax_2 options ----
         {
-            "name": "--embd-random-loss",
-            "type": lambda x: bool(strtobool(x)),
-            "default": True,
-            "help": "safecl_traj_jax_2: train the embedding to score random mixtures of "
-            "union segments as 0; false removes this loss (its logged values are then 0)",
+            "name": "--embd-random-loss-weight",
+            "type": float,
+            "default": 1.0,
+            "help": "safecl_traj_jax_2: weight of the random-score loss, which trains the "
+            "embedding to score random mixtures of union segments as 0 (default 1.0); "
+            "0 removes this loss (its logged values are then 0). "
+            "The logged Loss/embd_random is unweighted",
         },
         {
             "name": "--embd-fixed-freq",

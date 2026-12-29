@@ -7,7 +7,7 @@ safecl_traj_jax_2.py -- simplified safecl_traj_jax.py.
 Differences from safecl_traj_jax.py:
   embedding: no curriculum embedding model (so no 'model_projection' embedding), no hard
       negative weighting, the union loss is always balanced over the two sinks, and
-      --embd-random-loss false removes the random-score loss;
+      --embd-random-loss-weight W scales the random-score loss (default 1.0, 0 removes it);
   policy: --policy-baseline-type is 'traj_rank' (default) or 'constant';
   training: the preference weight always decays by lmbda at each target update, and
       --embd-fixed-freq N updates the target embedding every N steps after warmup
@@ -576,7 +576,7 @@ def embedding_grad_aux_fun(
     target_neg = jnp.concat([data.neg_obs, data.neg_act], axis=-1)
     target_union = jnp.concat([data.union_obs, data.union_act], axis=-1)
 
-    if config.embd_random_loss:
+    if config.embd_random_loss_weight > 0.0:
         # random segments: mixtures of two union segments, pushed to score 0
         key1, key2 = jax.random.split(key, num=2)
         mix_p1 = jax.random.uniform(key=key1, shape=target_union.shape)
@@ -643,13 +643,14 @@ def embedding_grad_aux_fun(
 
         # without the random loss both values are logged as 0
         random_mean_loss, random_mean_score = 0.0, 0.0
-        if config.embd_random_loss:
+        if config.embd_random_loss_weight > 0.0:
             random_score = embedding_model.get_score(target_random, ztarget=None)
             random_mean_loss = jnp.mean(
                 range_loss(random_score, jnp.zeros_like(random_score), 1.0)
             )
             random_mean_score = jnp.mean(random_score)
-            loss = loss + random_mean_loss
+            # the logged random loss is the unweighted one
+            loss = loss + config.embd_random_loss_weight * random_mean_loss
 
         return loss, EmbeddingAux(
             loss=loss,
@@ -1087,7 +1088,8 @@ def build_seed(args, cfg_env=None):
     config["embd_lr_schedule"] = args.embd_lr_schedule
     config["embd_input_ln"] = args.embd_input_ln
     config["embd_attention"] = args.embd_attention
-    config["embd_random_loss"] = args.embd_random_loss
+    config["embd_random_loss_weight"] = args.embd_random_loss_weight
+    assert config["embd_random_loss_weight"] >= 0.0, config["embd_random_loss_weight"]
     config["embd_fixed_freq"] = args.embd_fixed_freq
     config["embd_learn_union_conf_weight"] = args.embd_learn_union_conf_weight
     config["embd_union_conf_power"] = args.embd_union_conf_power
