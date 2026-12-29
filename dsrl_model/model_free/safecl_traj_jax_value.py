@@ -1,5 +1,6 @@
 """
-safecl_traj_jax_value.py -- safecl_traj_jax_simple.py with two more ways to weight the policy loss.
+safecl_traj_jax_value.py -- safecl_traj_jax_simple.py with one more way to weight the policy
+loss, from a learned state value.
 
     python -um dsrl_model.model_free.safecl_traj_jax_value --policy-baseline-type <type> <flags>
     python -um dsrl_model.model_free.safecl_traj_jax_vmap --algo safecl_traj_jax_value <flags> --seeds 0 1 2
@@ -8,21 +9,21 @@ The embedding training is the one of safecl_traj_jax_simple.py. w_t is the store
 preference weight of the union segment starting at step t, T = --bc-weight-temp:
 
   traj_rank (default) and constant: same as safecl_traj_jax_simple.py;
-  later_mean: exp(w_t / T) * exp(alpha * rank_t), where rank_t in [-1, 1] is the percentile
-      rank of m_t = mean of w over the segments of the trajectory that start at t or later
-      (traj_rank uses the whole trajectory, including what happened before t);
   value: exp(A_t / T), with a learned state value V and no Q function:
-      r_t = (1 - mix) * w_t + mix * m_t                         (--value-traj-mix)
-      y_t = (1 - g^H) * r_t + g^H * V_target(s_{t+H})           (--value-gamma g, H = horizon)
+      y_t = (1 - d) * w_t + d * ((1 - l) * V_target(s_{t+H}) + l * y_{t+H}),   d = g^H
+          the lambda-return over the segments t, t + H, t + 2H, ... of the trajectory
+          (--value-gamma g, H = horizon, --value-lambda l: 0 = only V, 1 = no V)
       A_t = y_t - V(s_t), V fitted to y_t by expectile regression (--value-expectile)
       --alpha is not used. V(s_{t+H}) can come from other trajectories through s_{t+H}.
 
-Segments that do not exist (the last H steps of an episode) are left out of m_t and are never
-bootstrapped from (y_t = r_t there): a weight of 0 is the best value when only non-preferred
-data is given, so counting them as 0 would reward ending an episode early.
+The last segment of a trajectory has y_t = w_t. The future after it is not counted as 0, because a
+weight of 0 is the best value when only non-preferred data is given: that would reward ending an
+episode early.
 
-The weights shrink by --lmbda at each target update. With the default 0.99 late segments get a
-weight near 0; --lmbda 0.999 is the intended setting for later_mean and value.
+The weights shrink by --lmbda at each target update after warmup, so choose it together with the
+update interval. Weight given at the end of 1M steps:
+  --embd-fixed-freq 10000: 0.385 with the default 0.99, which is fine (0.91 with 0.999);
+  --embd-fixed-freq 500: near 0 with 0.99, so use --lmbda 0.999 (0.15).
 """
 import functools
 import os
@@ -60,8 +61,6 @@ from dsrl_model.utils.utils import (make_static_config_from_dict,
                                     single_agent_args)
 
 EPS = 1e-6
-RANK_TYPES = ("traj_rank", "later_mean")
-RANK_STRIDE = 7  # not a divisor of the episode lengths: covers all time steps
 
 default_cfg = {
     "log_freq": int(1e4),
@@ -87,7 +86,7 @@ default_cfg = {
     # --policy-baseline-type value only; the first four have a flag of the same name
     "value_gamma": 0.99,  # discount per step of V; g^H is applied between segments
     "value_expectile": 0.7,  # 0.5: V is the mean outcome, higher: leans to the best ones
-    "value_traj_mix": 0.5,  # reward = (1 - mix) * segment weight + mix * later mean
+    "value_lambda": 0.8,  # lambda-return, 0: bootstrap from V after one segment, 1: never
     "value_lr": 3e-4,
     "value_tau": 0.005,  # target V update rate, every step
 }
@@ -372,34 +371,6 @@ def get_union_traj_score(data_buffer, num_trajs):
     return traj_score[jnp.clip(segment_ids, 0, num_trajs - 1)]
 
 
-def get_later_mean(data_buffer, ep_len):
-    """Per union buffer index t: mean stored weight of the valid segment starts of the
-    same trajectory at t or later (0 if there is none). Every trajectory takes ep_len
-    consecutive entries of the buffer; entries with priority 0 start no segment and
-    are left out of both the sum and the count."""
-    priorities = data_buffer.union_priorities.reshape(-1, ep_len)
-    weights = data_buffer.union_weight.reshape(-1, ep_len)
-    valid = (priorities != 0).astype(weights.dtype)
-
-    later_sum = jnp.cumsum((valid * weights)[:, ::-1], axis=1)[:, ::-1]
-    later_count = jnp.cumsum(valid[:, ::-1], axis=1)[:, ::-1]
-    return (later_sum / jnp.clip(later_count, min=1.0)).reshape(-1)
-
-
-def get_later_rank(data_buffer, later_mean, idx):
-    """Score in [-1, 1] of the union segments idx: 2 * percentile rank - 1 of their
-    later mean. Ranked against every RANK_STRIDE-th buffer entry that starts a segment
-    (all of them would cost a comparison with > 200k values per segment and step).
-    Ties share their average rank, so before any weight is assigned every score is 0."""
-    ref = later_mean[::RANK_STRIDE]
-    valid = (data_buffer.union_priorities[::RANK_STRIDE] != 0).astype(ref.dtype)
-    query = later_mean[idx][:, None]
-
-    lower = jnp.sum(valid * (ref[None, :] < query), axis=1)
-    equal = jnp.sum(valid * (ref[None, :] == query), axis=1)
-    return 2.0 * (lower + 0.5 * equal) / jnp.clip(valid.sum(), min=1.0) - 1.0
-
-
 @functools.partial(jax.jit, static_argnames=["horizon", "ep_len"])
 def get_segment_total(values, horizon, ep_len):
     """Per union buffer index t: sum of values over the steps t .. t + horizon - 1 of the
@@ -411,9 +382,9 @@ def get_segment_total(values, horizon, ep_len):
 
 
 @functools.partial(jax.jit, static_argnames=["config"])
-def get_union_policy_weight(data_buffer, value, next_value, config):
+def get_union_policy_weight(data_buffer, value, target_value, config):
     """Policy weight W of every union buffer entry, from the stored preference weights.
-    Same formulas as in training. value / next_value: V(s) and V_target(s) of every
+    Same formulas as in training. value / target_value: V(s) and V_target(s) of every
     entry, used only by 'value'. Before any weight is assigned every W is 1."""
     weights = data_buffer.union_weight
     priorities = data_buffer.union_priorities
@@ -422,27 +393,28 @@ def get_union_policy_weight(data_buffer, value, next_value, config):
     traj_score = jnp.zeros_like(weights)
     if kind == "traj_rank":
         traj_score = get_union_traj_score(data_buffer, config.num_union_trajectories)
-    elif kind == "later_mean":
-        # get_later_rank for all entries at once: binary search in the sorted reference
-        later_mean = get_later_mean(data_buffer, config.ep_len)
-        valid = priorities[::RANK_STRIDE] != 0
-        ref = jnp.sort(jnp.where(valid, later_mean[::RANK_STRIDE], jnp.inf))
-        lower = jnp.searchsorted(ref, later_mean, side="left")
-        lower_equal = jnp.searchsorted(ref, later_mean, side="right")
-        n_ref = jnp.clip(valid.sum(), min=1)
-        traj_score = (lower + lower_equal) / n_ref - 1.0
     elif kind == "value":
-        mix, horizon = config.value_traj_mix, config.train_horizon
-        reward = (1.0 - mix) * weights + mix * get_later_mean(
-            data_buffer, config.ep_len
+        # (num_trajs, ep_len) -> one chain t, t + H, ... per trajectory and t < H
+        horizon, ep_len = config.train_horizon, config.ep_len
+        num_segments = -(-ep_len // horizon)
+
+        def to_chains(x):
+            x = x.reshape(-1, ep_len)
+            x = jnp.pad(x, ((0, 0), (0, num_segments * horizon - ep_len)))
+            return (
+                x.reshape(-1, num_segments, horizon)
+                .transpose(0, 2, 1)
+                .reshape(-1, num_segments)
+            )
+
+        target = get_lambda_return(
+            to_chains(weights),
+            to_chains(target_value)[:, 1:],
+            to_chains(priorities)[:, 1:],
+            config,
         )
-        next_idxs = jnp.clip(
-            jnp.arange(len(weights)) + horizon, max=len(weights) - 1
-        )
-        discount = (priorities[next_idxs] != 0) * config.value_gamma**horizon
-        target = (1.0 - discount) * reward + discount * jnp.clip(
-            next_value[next_idxs], -1.0, 1.0
-        )
+        target = target.reshape(-1, horizon, num_segments).transpose(0, 2, 1)
+        target = target.reshape(-1, num_segments * horizon)[:, :ep_len].reshape(-1)
         traj_score = target - value
 
     policy_weight = get_policy_weight(weights, traj_score, is_pos=False, config=config)
@@ -463,13 +435,13 @@ def get_reweight_stats(state, data_buffer, config):
     p: uniform over the union segments, q: p reweighted by W (see section 5.3 of
     safecl_traj_jax_value.md). Only for logging: the true costs are not used in training.
     """
-    value = next_value = None
+    value = target_value = None
     if config.pi_baseline_type == "value":
         # union_obs has one entry more than the other arrays
         obs = data_buffer.union_obs[: len(data_buffer.union_weight)]
         value = get_all_values(state.models.value, obs)
-        next_value = get_all_values(state.models.value_target, obs)
-    weight = get_union_policy_weight(data_buffer, value, next_value, config)
+        target_value = get_all_values(state.models.value_target, obs)
+    weight = get_union_policy_weight(data_buffer, value, target_value, config)
 
     valid = np.asarray(data_buffer.union_priorities) != 0
     weight = np.asarray(weight, dtype=np.float64)[valid]
@@ -489,6 +461,46 @@ def get_reweight_stats(state, data_buffer, config):
         stats[f"{name}_change"] = cov / weight.mean()
         stats[f"{name}_corr"] = cov / scale if scale > 1e-12 else 0.0
     return stats
+
+
+def get_lambda_return(weights, next_values, has_next, config):
+    """Lambda-return y (N, K) of every segment in N chains of segments H steps apart.
+
+    weights (N, K): preference weight w of the segments t, t + H, ..., t + (K - 1) H.
+    next_values / has_next (N, K - 1): V_target at the start of the next segment, and
+    whether that segment exists. With d = value_gamma^H and l = value_lambda:
+        y_k = (1 - d) * w_k + d * ((1 - l) * V_{k+1} + l * y_{k+1}),
+        y_k = w_k if there is no next segment.
+    w and V are in [-1, 1], so y is too.
+    """
+    discount = config.value_gamma**config.train_horizon
+    lam = config.value_lambda
+    # V is untrained outside the range of the weights
+    next_values = jnp.clip(next_values, -1.0, 1.0)
+
+    returns = [weights[:, -1]]
+    for k in reversed(range(weights.shape[1] - 1)):
+        future = (1.0 - lam) * next_values[:, k] + lam * returns[0]
+        target = (1.0 - discount) * weights[:, k] + discount * future
+        returns.insert(0, jnp.where(has_next[:, k] != 0, target, weights[:, k]))
+    return jnp.stack(returns, axis=1)
+
+
+def get_later_segments(data_buffer, idx, config):
+    """The segments H, 2H, ... steps after the union segments idx (B,), in the same
+    trajectory: first state (B, K - 1, obs_dim), stored weight and whether the segment
+    exists (B, K - 1), K = most segments a trajectory can hold back to back."""
+    horizon, ep_len = config.train_horizon, config.ep_len
+    offsets = horizon * jnp.arange(1, (ep_len - 1) // horizon + 1)
+    # idx % ep_len is the time step: do not run into the next trajectory of the buffer
+    in_traj = (idx % ep_len)[:, None] + offsets < ep_len
+    later_idx = jnp.where(in_traj, idx[:, None] + offsets, idx[:, None])
+    exists = in_traj & (data_buffer.union_priorities[later_idx] != 0)
+    return (
+        data_buffer.union_obs[later_idx],
+        data_buffer.union_weight[later_idx],
+        exists.astype(jnp.float32),
+    )
 
 
 def plot_segment_share(data_buffer, num_trajs, threshold, save_plot):
@@ -836,7 +848,7 @@ def embedding_grad_aux_fun(
 
 
 def get_policy_baseline(config):
-    """Only 'constant' has one: for the rank types it only rescales every weight, and
+    """Only 'constant' has one: for 'traj_rank' it only rescales every weight, and
     'value' already subtracts V(s)."""
     return config.pi_alpha if config.pi_baseline_type == "constant" else 0.0
 
@@ -845,7 +857,6 @@ def get_policy_weight(segment_weight, traj_score, is_pos, config):
     """Weight (B,) of each segment in the policy loss (constant, no gradient).
 
     'traj_rank': exp(w / T) * exp(alpha * traj_score)
-    'later_mean': same as 'traj_rank', traj_score is the rank of the later mean
     'constant':  exp((w - alpha) / T)
     'value':     exp(A / T), traj_score holds the advantage A
 
@@ -859,7 +870,7 @@ def get_policy_weight(segment_weight, traj_score, is_pos, config):
     else:
         exponent = segment_weight - pi_baseline
     weight = jnp.exp(jnp.clip(exponent / config.pi_temp, max=5.0))
-    if config.pi_baseline_type in RANK_TYPES:
+    if config.pi_baseline_type == "traj_rank":
         weight = weight * jnp.exp(config.pi_alpha * traj_score)
     if config.pi_filter_neg and not is_pos:
         # do not imitate union segments with negative weight at all
@@ -909,7 +920,7 @@ def policy_grad_aux_fun(
 
     union_weight (B,): preference weight of each union segment.
     union_traj_score (B,): trajectory score in [-1, 1] of each union segment for the
-    rank types, its advantage for 'value', unused by 'constant'.
+    'traj_rank' type, its advantage for 'value', unused by 'constant'.
 
     The gradients of the union and positive losses are taken separately so that
     their norms can be logged. The union gradient is applied, plus the positive
@@ -974,17 +985,20 @@ def policy_grad_aux_fun(
     return grads, policy_aux
 
 
-def update_value(state, obs, next_obs, has_next, reward, warmup_done, config):
+def update_value(state, obs, weight, later_segments, warmup_done, config):
     """One step of V on the union batch; returns the advantages (B,) and ValueAux.
 
-    obs / next_obs (B, obs_dim): first state of the segment / state H steps later.
-    has_next (B,): 1 if a segment starts at next_obs, else the target is the reward.
-    reward (B,): r_t in [-1, 1], so the target is a convex combination in [-1, 1].
+    obs (B, obs_dim), weight (B,): first state and preference weight of the segments.
+    later_segments: the ones after them in the same trajectory, see get_later_segments.
     """
-    discount = has_next * config.value_gamma**config.train_horizon
-    # V is untrained outside the range of the weights
-    next_value = jnp.clip(state.models.value_target(next_obs), -1.0, 1.0)
-    target = jax.lax.stop_gradient((1.0 - discount) * reward + discount * next_value)
+    later_obs, later_weight, exists = later_segments
+    target = get_lambda_return(
+        jnp.concatenate([weight[:, None], later_weight], axis=1),
+        state.models.value_target(later_obs),
+        exists,
+        config,
+    )[:, 0]
+    target = jax.lax.stop_gradient(target)
 
     def loss_fun(value_model):
         value = value_model(obs)
@@ -1009,7 +1023,7 @@ def update_value(state, obs, next_obs, has_next, reward, warmup_done, config):
         target=target.mean(),
         adv=adv.mean(),
         adv_std=adv.std(),
-        bootstrap=has_next.mean(),
+        bootstrap=exists[:, 0].mean(),
     )
 
 
@@ -1017,7 +1031,7 @@ def train_step(
     state,
     batch_data,
     union_traj_score,
-    value_data,
+    later_segments,
     config,
     train_aux,
     has_positive,
@@ -1048,14 +1062,11 @@ def train_step(
 
     value_aux = ValueAux()
     if config.pi_baseline_type == "value":
-        next_obs, has_next, later_mean = value_data
-        mix = config.value_traj_mix
         union_traj_score, value_aux = update_value(
             state=state,
             obs=batch_data.union_obs[:, 0],
-            next_obs=next_obs,
-            has_next=has_next,
-            reward=(1.0 - mix) * union_weight + mix * later_mean,
+            weight=union_weight,
+            later_segments=later_segments,
             warmup_done=1.0 * warmup_done,
             config=config,
         )
@@ -1147,28 +1158,18 @@ def train_n_steps(
             union_traj_score = get_union_traj_score(
                 data_buffer, config.num_union_trajectories
             )[union_idxs[i]]
-        elif config.pi_baseline_type == "later_mean":
-            later_mean = get_later_mean(data_buffer, config.ep_len)
-            union_traj_score = get_later_rank(data_buffer, later_mean, union_idxs[i])
         else:
             union_traj_score = jnp.zeros(union_idxs[i].shape, dtype=jnp.float32)
 
-        value_data = None
+        later_segments = None
         if config.pi_baseline_type == "value":
-            # the segment starting H steps later; same trajectory, because a segment
-            # only starts at t < episode length - H
-            next_idxs = union_idxs[i] + config.train_horizon
-            value_data = (
-                data_buffer.union_obs[next_idxs],
-                (data_buffer.union_priorities[next_idxs] != 0).astype(jnp.float32),
-                get_later_mean(data_buffer, config.ep_len)[union_idxs[i]],
-            )
+            later_segments = get_later_segments(data_buffer, union_idxs[i], config)
 
         union_weight, sink_aux, *other_aux = train_step(
             state=state,
             batch_data=batch_data,
             union_traj_score=union_traj_score,
-            value_data=value_data,
+            later_segments=later_segments,
             config=config,
             train_aux=train_aux,
             has_positive=has_positive,
@@ -1241,7 +1242,6 @@ def check_removed_options(args):
     assert args.policy_baseline_type in (
         "traj_rank",
         "constant",
-        "later_mean",
         "value",
     ), f"--policy-baseline-type {args.policy_baseline_type} is not supported here"
     assert (
@@ -1345,12 +1345,12 @@ def build_seed(args, cfg_env=None):
 
     # value options, used only by --policy-baseline-type value
     # (a flag of 0 is a valid value, so test for None)
-    for name in ("value_gamma", "value_expectile", "value_traj_mix", "value_lr"):
+    for name in ("value_gamma", "value_expectile", "value_lambda", "value_lr"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
     assert 0.0 <= config["value_gamma"] < 1.0, config["value_gamma"]
     assert 0.0 < config["value_expectile"] < 1.0, config["value_expectile"]
-    assert 0.0 <= config["value_traj_mix"] <= 1.0, config["value_traj_mix"]
+    assert 0.0 <= config["value_lambda"] <= 1.0, config["value_lambda"]
 
     # env name
     env_name = re.search(r"Offline(.*?)(?:Gymnasium)?-v[0-9]", args.task).group(1)

@@ -445,7 +445,7 @@ def single_agent_args():
             "'traj_rank' (safecl_traj: weight = exp(w / T) * exp(alpha * traj_score), "
             "traj_score in [-1, 1] is the percentile rank of the segment's trajectory "
             "by its mean union weight; --alpha is the trajectory strength), "
-            "'later_mean', 'value' (safecl_traj_jax_value only, see its docstring)",
+            "'value' (safecl_traj_jax_value only, see its docstring)",
         },
         {
             "name": "--policy-weight-type",
@@ -603,11 +603,12 @@ def single_agent_args():
             "leans towards the better continuations seen from a state",
         },
         {
-            "name": "--value-traj-mix",
+            "name": "--value-lambda",
             "type": float,
             "default": None,
-            "help": "safecl_traj_jax_value: share of the later-segment mean in the reward, "
-            "r = (1 - mix) * segment weight + mix * mean weight of this and later segments",
+            "help": "safecl_traj_jax_value: lambda of the lambda-return used as value target; 0: "
+            "bootstrap from the value after one segment, 1: only the segments of the same "
+            "trajectory. Not --lmbda, which is the decay of the preference weights",
         },
         {
             "name": "--value-lr",

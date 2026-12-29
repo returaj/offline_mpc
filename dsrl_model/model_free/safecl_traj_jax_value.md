@@ -1,13 +1,12 @@
 # Policy baseline types in `safecl_traj_jax_value.py`
 
 `--policy-baseline-type` decides **how strongly the policy imitates each union segment**.
-Everything else (embedding training, network, optimiser) is the same for all four types.
+Everything else (embedding training, network, optimiser) is the same for all three types.
 
 | Type | Question it asks about a segment | Extra network |
 |---|---|---|
 | `constant` | Is this segment good? | no |
 | `traj_rank` (default) | Is this segment good, and is its whole trajectory good? | no |
-| `later_mean` | Is this segment good, and does the trajectory go well from here on? | no |
 | `value` | Does it go better from here than is usual for this state? | V(s) |
 
 ## 1. What all types share
@@ -40,10 +39,10 @@ $$
 ℓ is the behaviour cloning (BC) loss of one step and γ is `--gamma` (0.9). One number W_t
 multiplies all 50 steps of the segment. No gradient flows through W_t.
 
-**The four types differ only in W_t.** T is `--bc-weight-temp` and α is `--alpha`. By default
+**The three types differ only in W_t.** T is `--bc-weight-temp` and α is `--alpha`. By default
 T = 0.2 and α = 2.5, except on AntRun, where T = 0.1 and α = 4.0.
 
-## 2. The four weights
+## 2. The three weights
 
 ### `constant`
 
@@ -81,63 +80,65 @@ Every segment of a trajectory gets the same ρ. It is recomputed at every traini
 stored weights.
 
 **Weakness:** a bad start lowers the weight of a good ending, although the ending did not cause it.
-
-### `later_mean`
-
-$$m_t = \text{mean of } w_{t'} \text{ over the segments of the same trajectory with } t' \ge t$$
-
-$$W_t = \exp\big(\min(w_t/T,\ 5)\big)\cdot\exp(\alpha\,\rho_t),\qquad \rho_t = \text{rank of } m_t \text{ in } [-1, 1]$$
-
-Same formula as `traj_rank`, but ρ now changes with t and looks only forward.
-
-**How ρ_t is computed** (`get_later_mean`, `get_later_rank`):
-
-1. For each segment start t of a trajectory, average w over the segments that start at t or later.
-   With t_last the last segment start of the trajectory:
-
-$$m_t = \frac{1}{t_{last}-t+1}\sum_{t'=t}^{t_{last}} w_{t'}$$
-
-   The last H steps start no segment. They are left out of the sum and the count, not counted as 0.
-
-2. Compare m_t with a reference set R of later means from **all** trajectories and time steps:
-
-$$\text{lower}_t = \#\{m\in R : m < m_t\},\qquad \text{equal}_t = \#\{m\in R : m = m_t\}$$
-
-3. Convert to a percentile and rescale it:
-
-$$\rho_t = 2\,\frac{\text{lower}_t + \tfrac12\,\text{equal}_t}{|R|} - 1$$
-
-**`RANK_STRIDE = 7`** sets the size of R: it is every 7th entry of the union buffer, keeping only
-entries that start a segment. It is there for speed only. With 500 trajectories of 500 steps the
-buffer has 250,000 entries, and every segment of the batch would be compared with all of them at
-every training step; with a stride of 7 it is about 36,000. So ρ_t is a close estimate of the full
-rank, not the exact one.
-
-Why 7 and not 10: trajectories lie one after the other in the buffer, each with a fixed length such as
-200, 300 or 500. A stride of 10 divides these lengths, so R would only ever contain steps 0, 10, 20, ...
-of each trajectory. 7 does not divide them, so R covers all time steps across the trajectories.
-`RANK_STRIDE = 1` gives the exact rank but is slower. Only `later_mean` uses it.
-
-As before, ρ = 0 for all segments before any weight is assigned.
-
-*Example (section 3, with all 12 segments as R):* the last segment of X has m = 0.8, the largest
-value. So lower = 11, equal = 1 (itself) and ρ = 2 × 11.5/12 - 1 = 0.92.
-
-**Weakness:** it only knows what happened next in this one trajectory. It cannot use the fact that
-another trajectory passed through the same state and did better.
+`value` avoids this: it judges a segment only by what follows from its first state.
 
 ### `value`
 
-**Step 1: reward.** Mix the segment weight and the later mean (`--value-traj-mix`, 0.5):
+**Step 1: one-segment target.** The weight of this segment, plus how good the state 50 steps later is:
 
-$$r_t = (1-\text{mix})\,w_t + \text{mix}\,m_t$$
+$$G^{(1)}_t = (1-\delta)\,w_t + \delta\,V_{target}(s_{t+H}),\qquad \delta = g^H$$
 
-**Step 2: target.** The reward of this segment, plus how good the state 50 steps later is:
+g is `--value-gamma` (0.99), so δ = 0.605: about 40% this segment and 60% the future.
 
-$$y_t = (1-g^H)\,r_t + g^H\,V_{target}(s_{t+H})$$
+*Where (1 - δ) comes from.* It is the usual discounted return, rescaled to stay in [-1, 1]. Read w_t as
+the average reward per step inside the segment. The usual value is
 
-g is `--value-gamma` (0.99), so g^H = 0.605: about 40% this segment and 60% the future. The two
-parts sum to 1, so y_t stays between -1 and 1. If no segment starts at t+H, then y_t = r_t.
+$$V_{std}(s_t) = \sum_{j=0}^{H-1} g^j w_t + g^H V_{std}(s_{t+H})$$
+
+Multiply everything by (1 - g). The sum becomes (1 - g^H) w_t, and with V = (1 - g) V_std:
+
+$$(1-g)V_{std}(s_t) = (1-g^H)\,w_t + g^H\,(1-g)V_{std}(s_{t+H})
+\ \Longrightarrow\ V(s_t) = (1-g^H)\,w_t + g^H\,V(s_{t+H})$$
+
+The factor (1 - g) in front of the last term is part of V, which is what the network learns.
+
+- Nothing else changes: all values and advantages are scaled by the same number, also with the expectile
+  loss. It only changes what T means.
+- V has the same range as w, so T and the clipping to [-1, 1] keep their meaning if g or H changes.
+
+**Step 2: λ-return.** One segment is a noisy signal, and V is only an estimate. So we average the targets
+that use 1, 2, 3, ... real segments of the trajectory before switching to V. With N segments left
+(t, t+H, t+2H, ...):
+
+$$G^{(n)}_t = (1-\delta)\sum_{k=0}^{n-1}\delta^k w_{t+kH} + \delta^n\,V_{target}(s_{t+nH}),
+\qquad G^{(N)}_t = (1-\delta)\sum_{k=0}^{N-2}\delta^k w_{t+kH} + \delta^{N-1} w_{t+(N-1)H}$$
+
+$$y_t = (1-l)\sum_{n=1}^{N-1} l^{\,n-1} G^{(n)}_t + l^{\,N-1} G^{(N)}_t$$
+
+l is `--value-lambda` (0.8); it is not `--lmbda`, the decay of the weights. This is the λ-return of TD(λ),
+with one segment as one step. The code (`get_lambda_return`) computes it backwards from the last segment:
+
+$$y_t = (1-\delta)\,w_t + \delta\big[(1-l)\,V_{target}(s_{t+H}) + l\,y_{t+H}\big],\qquad y_t = w_t \text{ at the last segment}$$
+
+*Proof that both are the same.* For n ≥ 2, G^(n)_t = (1-δ) w_t + δ G^(n-1)_{t+H}. Insert this into the
+average. The weights of the average sum to 1, so (1-δ) w_t comes out once. The n = 1 term leaves
+δ(1-l) V_target(s_{t+H}). Every other term has a factor l; taking it out leaves the same average one segment later,
+which is y_{t+H}. ∎
+
+| l | Target uses | Effect |
+|---|---|---|
+| 0 | V after one segment | most stitching, relies most on V |
+| 0.8 | both | trade-off (default) |
+| 1 | only the segments of this trajectory | no stitching in the target; a discounted average of the weights from here on |
+
+- All weights are positive and sum to 1, so y_t stays in [-1, 1].
+- With one fixed V in all places, y_t - V(s_t) is the GAE advantage with discount δ. In the code y_t uses
+  V_target, so this holds only approximately.
+- *End of the episode:* y_t = w_t means that the last weight is assumed to continue. A future of 0 would be
+  the best outcome in LfN and the worst in LfP.
+- *Why 0.8:* on CarCircle2 (one checkpoint, no policy trained) the correlation of A with a lower future
+  cost was 0.25 for l = 0, 0.34 for 0.8 and 0.36 for 1. This test favours a large l, because it looks at the
+  same trajectory and cannot reward stitching. Treat 0.8 as a starting point for an ablation.
 
 **Step 3: learn V with the expectile loss** (`update_value`). Let d be the error of V on one segment:
 
@@ -168,7 +169,7 @@ $$\tau\;\mathbb{E}\big[\max(y-V,0)\big] = (1-\tau)\;\mathbb{E}\big[\max(V-y,0)\b
 the average behaviour in the data does. A larger τ gives that, but if it is too large, V follows
 noisy or lucky weights.
 
-*Target network.* V_target in step 2 is a slow copy of V, updated at every step after warmup. Its
+*Target network.* V_target in steps 1 and 2 is a slow copy of V, updated at every step after warmup. Its
 output is clipped to [-1, 1], the range of the weights:
 
 $$\theta_{target} \leftarrow 0.995\,\theta_{target} + 0.005\,\theta_V$$
@@ -196,41 +197,33 @@ the code.
 | Y | 0.8, 0.7, -0.6, -0.9 | good start, bad end |
 | Z | 0.5, 0.6, 0.5, 0.6 | steadily good |
 
-**Rank ρ**
+**`traj_rank`**
 
-| | `traj_rank` | `later_mean` |
+| | ρ | Policy weight W |
 |---|---|---|
-| X | -1, -1, -1, -1 | -0.42, -0.08, 0.75, 0.92 |
-| Y | 0, 0, 0, 0 | -0.25, -0.58, -0.75, -0.92 |
-| Z | 1, 1, 1, 1 | 0.17, 0.42, 0.17, 0.58 |
+| X | -1, -1, -1, -1 | 0.001, 0.002, 1.6, 4.5 |
+| Y | 0, 0, 0, 0 | 55, 33, 0.05, 0.01 |
+| Z | 1, 1, 1, 1 | 148, 245, 148, 245 |
 
-**Policy weight W**
+The good ending of X is nearly discarded (4.5), because X starts badly.
 
-| | `traj_rank` | `later_mean` |
-|---|---|---|
-| X | 0.001, 0.002, 1.6, 4.5 | 0.004, 0.015, 131, 540 |
-| Y | 55, 33, 0.05, 0.01 | 29, 7.7, 0.008, 0.001 |
-| Z | 148, 245, 148, 245 | 18, 57, 18, 86 |
+**`value`** (l = 0.8, segments taken as H steps apart). The values V are made up for the example.
 
-`traj_rank` nearly discards the good ending of X (4.5). `later_mean` gives it the largest weight (540).
+*First segment of X.* w = -0.9, -0.8, 0.6, 0.8. Suppose V at the start of segments 2, 3, 4 is 0.3, 0.6, 0.7,
+and V(s_t) = -0.4. Backwards from the last segment:
 
-**`value`, first segment of X.** w = -0.9 and m = -0.075, so r = -0.49. Suppose V(s_{t+H}) = 0.6
-and V(s_t) = -0.1:
+- y_4 = 0.8
+- y_3 = 0.395 × 0.6 + 0.605 × (0.2 × 0.7 + 0.8 × 0.8) = 0.71
+- y_2 = 0.395 × (-0.8) + 0.605 × (0.2 × 0.6 + 0.8 × 0.71) = 0.10
+- y_1 = 0.395 × (-0.9) + 0.605 × (0.2 × 0.3 + 0.8 × 0.10) = -0.27
+- A = -0.27 - (-0.4) = 0.13 and W = exp(0.13 / 0.2) = 1.9
 
-- y = 0.395 × (-0.49) + 0.605 × 0.6 = 0.17
-- A = 0.17 - (-0.1) = 0.27
-- W = exp(0.27 / 0.2) = 3.9
+The segment is bad, but the result is better than usual for this poor state, so it is imitated.
 
-The segment looks bad, but it leads from a poor state to a good one, so it is imitated.
+*First segment of Y.* w = 0.8, 0.7, -0.6, -0.9. Suppose V at segments 2, 3, 4 is 0.1, -0.6, -0.8, and
+V(s_t) = 0.4. The same steps give y_1 = 0.25, so A = 0.25 - 0.4 = -0.15 and W = 0.46.
 
-**`value`, first segment of Y.** w = 0.8 and m = 0, so r = 0.40. Suppose V(s_{t+H}) = -0.6
-and V(s_t) = 0.3:
-
-- y = 0.395 × 0.40 + 0.605 × (-0.6) = -0.21
-- A = -0.21 - 0.3 = -0.51
-- W = exp(-0.51 / 0.2) = 0.08
-
-The segment looks good but leads somewhere bad, so it is mostly ignored.
+The segment is good, but the result is worse than usual for this good state, so it counts less.
 
 ## 4. Does `value` need trajectory BC?
 
@@ -283,8 +276,6 @@ weights, fewer actions per update, or the untrained episode end. Which one it is
 ### For the other types
 
 - `traj_rank`: ρ is the same along the whole trajectory, so only the w_t part is smoothed.
-- `later_mean`: m_t looks forward from t, so the same argument as for `value` applies, but m_t
-  changes slowly with t and the effect should be smaller.
 - `constant`: w_t scores the 50 steps together, so weighting the segment as a whole is natural.
 
 ### How to do it
@@ -304,7 +295,7 @@ $$L_\pi = \frac{1}{BH}\sum_t\sum_{j=0}^{H-1} \exp\big(\min(A_{t+j}/T,\ 5)\big)\;
 ## 5. Justification for the paper
 
 **Short answer.** Yes, there is a valid theory for the *form* of the loss: it is the exact solution of a
-KL-constrained improvement problem, projected onto the policy. It holds for all four types. It does
+KL-constrained improvement problem, projected onto the policy. It holds for all three types. It does
 **not** prove that the policy is safe. That needs one more condition, which can be measured (5.3).
 
 Assumptions throughout: the embedding, and so w, is frozen; the loss is the negative log-likelihood
@@ -328,12 +319,11 @@ Staying close to p is what makes this suitable offline: q* never puts mass on se
 |---|---|---|
 | `constant` | w_t - α | α cancels in q* |
 | `traj_rank` | w_t + αT ρ_traj | two scores: segment and trajectory |
-| `later_mean` | w_t + αT ρ_t | two scores: segment and what follows |
 | `value` | A_t | score relative to the state |
 
 The cap at 5 replaces the capped part of f by min(·, 5T), which is still a bounded score.
 
-**Rank types: T and α have a clear meaning.** The product exp(w/T)·exp(αρ) solves
+**`traj_rank`: T and α have a clear meaning.** The product exp(w/T)·exp(αρ) solves
 
 $$\min_q\ \mathrm{KL}(q\,\|\,p)\quad\text{s.t.}\quad \mathbb{E}_q[w]\ge c_1,\quad \mathbb{E}_q[\rho]\ge c_2$$
 
@@ -435,15 +425,17 @@ reproduce the segments of q*, because π* can visit states in different proporti
 ### 5.4 Extra result for `value`
 
 **V is well defined.** With a frozen embedding, the update of V shrinks the distance between any two
-value functions by at least g^H = 0.605, because an expectile never enlarges differences. So there is a
-unique V to converge to (shown for finitely many states).
+value functions at least to a fraction δ(1-l)/(1-δl) of what it was (0.23 for l = 0.8, 0.605 for l = 0),
+because an expectile never enlarges differences. So there is a unique V to converge to (shown for finitely
+many states). For τ = 0.5 this V is the same for every l, so l only trades bias against noise. For τ > 0.5 it
+depends on l: a larger l lets V lean more towards lucky trajectories.
 
 **V(s) as a normaliser.** Applying 5.1 separately to each start state with score y gives the weight
 exp((y - V*(s))/T) with V*(s) = T log E[e^{y/T} | s]. The learned V is a stand-in for V*. With pure
 single-step BC and no cap, V(s) cancels and changes only how much each state counts, not the best action.
 
 **Policy improvement.** Treat the H actions as one large action u, executed as a whole, and let Q(s,u) be
-the value of doing u and then following the data. Assume deterministic dynamics, τ = 0.5 and mix = 0. Then
+the value of doing u and then following the data. Assume deterministic dynamics, τ = 0.5 and l = 0. Then
 y = Q(s,u), and W = exp((Q - V)/T) increases with Q, so
 
 $$\mathbb{E}_{u\sim q^*(\cdot|s)}[Q(s,u)] \ \ge\ V(s)\quad\text{for every } s$$
@@ -451,7 +443,7 @@ $$\mathbb{E}_{u\sim q^*(\cdot|s)}[Q(s,u)] \ \ge\ V(s)\quad\text{for every } s$$
 By the standard policy improvement argument, the policy that plays such large actions collects at least as
 much discounted preference weight as the data policy.
 
-**Gap to the code:** we use τ = 0.7 and mix = 0.5, and a policy that picks one action at a time. The result
+**Gap to the code:** we use τ = 0.7 and l = 0.8, and a policy that picks one action at a time. The result
 motivates the method; it is not a guarantee for it.
 
 ### 5.5 What cannot be claimed
@@ -462,11 +454,12 @@ motivates the method; it is not a guarantee for it.
   the average weight rises by a factor of 1.65 with no real gain. In random environments a lucky segment
   can look like a good action. The argument is cleanest for (nearly) deterministic dynamics.
 - **Moving weights.** The embedding changes during training. The theory describes each frozen stage.
-- **The rank is a design choice.** The theory accepts any f. It does not say that ρ_traj or ρ_t is the
+- **The rank is a design choice.** The theory accepts any f. It does not say that ρ_traj is the
   best one; that is for the ablation.
 - **Not a new principle.** Exponentially weighted BC from a KL constraint is known (REPS, MARWIL, AWR,
-  AWAC, IQL). What is ours is where f comes from (weights propagated from few labels, no reward or cost)
-  and the two-constraint form with the trajectory rank.
+  AWAC, IQL), and so are the λ-return and GAE. What is ours is where f comes from
+  (weights propagated from few labels, no reward or cost) and the two-constraint form with the
+  trajectory rank.
 
 ### 5.6 How to use it in the paper
 
@@ -485,19 +478,31 @@ Draft text for Section 4.2, for `traj_rank`:
 > correlated with cost, which we verify empirically.
 
 Related work, listed from memory, so check each entry before citing: REPS (Peters et al., 2010); MARWIL
-(Wang et al., 2018); AWR (Peng et al., 2019); AWAC (Nair et al., 2020); IQL (Kostrikov et al., 2022);
-expectiles (Newey and Powell, 1987); BC compounding error (Ross and Bagnell, 2010); limits of
+(Wang et al., 2018); TD(λ) (Sutton, 1988); GAE (Schulman et al., 2016); AWR
+(Peng et al., 2019); AWAC (Nair et al., 2020); IQL (Kostrikov et al., 2022); expectiles (Newey and Powell, 1987); BC compounding error (Ross and Bagnell, 2010); limits of
 outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022; Paster et al., 2022).
 
 ## 6. Practical notes
 
 - **Labelled positives.** Their weight uses w = 1 and ρ = 1 (`value`: A = 1). By default they are
   **only logged**; the policy trains on them only with `--pi-pos-grad`.
-- **Decay.** As λ^k gets small, w and A shrink and exp(w/T) and exp(A/T) approach 1. The rank types
-  still separate segments through ρ. `value` has no rank, so it drifts towards plain BC. Use
-  `--lmbda 0.999` and watch `Mean/decay_weight` and `Mean/value_adv_std`.
+- **Decay.** As λ^k gets small, w and A shrink and exp(w/T) and exp(A/T) approach 1. `traj_rank`
+  still separates segments through ρ. `value` has no rank, so it drifts towards plain BC.
+  How small λ^k gets depends on `--lmbda` **and** on the refresh interval, so choose them together.
+  λ^k after 1M steps, with 50K warmup steps:
+
+  | `--embd-fixed-freq` | Refreshes | λ = 0.99 | λ = 0.999 |
+  |---|---|---|---|
+  | 500 | 1900 | ~0 | **0.15** |
+  | 10000 | 95 | **0.385** | 0.91 |
+
+  Bold is the suggested choice. At 10000, 0.999 is almost no decay, so segments that enter a sink early
+  would hardly count more than late ones. A segment keeps its largest weight while it stays in a sink, so
+  the small values apply to late entries and to segments outside both sinks. Without
+  `--embd-fixed-freq` the interval changes during training; check `Mean/decay_weight`. For `value`, also
+  watch `Mean/value_adv_std`: if it falls well below T, lower T first.
 - **Evidence so far.** Only correctness checks and one offline study on CarCircle2 (one seed).
-  No policy has been trained to completion with `later_mean` or `value`.
+  No policy has been trained to completion with `value`.
 
 | Flag | Default | Used by |
 |---|---|---|
@@ -507,5 +512,5 @@ outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022;
 | `--lmbda` (λ) | 0.99 | all |
 | `--value-gamma` (g) | 0.99 | `value` |
 | `--value-expectile` | 0.7 | `value` |
-| `--value-traj-mix` | 0.5 | `value` |
+| `--value-lambda` (l) | 0.8 | `value` |
 | `--value-lr` | 3e-4 | `value` |
