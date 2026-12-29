@@ -1579,7 +1579,16 @@ def log_chunk(
     if steps % (10 * config["save_freq"]) == 0:
         save_plots(sd, data_buffer, train_aux.weight, tag=f"{steps}_{sd.args.seed}")
     if steps % config["save_freq"] == 0:
-        save_models(sd, steps)
+        if sd.config_data.pi_baseline_type == "value":
+            sd.logger.nn_model_save(
+                itr=steps, nn_model_saver_element=sd.state.models.value, prefix="value"
+            )
+        sd.logger.nn_model_save(
+            itr=steps, nn_model_saver_element=sd.embedding_model, prefix="embedding"
+        )
+        sd.logger.nn_model_save(
+            itr=steps, nn_model_saver_element=sd.policy_model, prefix="bc_policy"
+        )
 
 
 def finish_seed(sd, steps, train_aux, data_buffer):
