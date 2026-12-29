@@ -375,7 +375,29 @@ For any quantity U of a segment, for example U = -cost or U = reward:
 
 $$\mathbb{E}_{q^*}[U] - \mathbb{E}_p[U] = \frac{\mathrm{Cov}_p(W, U)}{\mathbb{E}_p[W]}$$
 
-*Proof.* E_{q*}[U] = E_p[WU] / E_p[W]. ∎
+*Proof.* From 5.1, q* is the data distribution reweighted by W and divided by its total weight:
+
+$$q^*(\sigma) = \frac{p(\sigma)\,W(\sigma)}{\mathbb{E}_p[W]}$$
+
+1. Insert this into the expected value of U under q*:
+
+$$\mathbb{E}_{q^*}[U] = \sum_\sigma q^*(\sigma)\,U(\sigma)
+= \frac{\sum_\sigma p(\sigma)\,W(\sigma)\,U(\sigma)}{\mathbb{E}_p[W]}
+= \frac{\mathbb{E}_p[WU]}{\mathbb{E}_p[W]}$$
+
+2. Subtract E_p[U], written over the same denominator:
+
+$$\mathbb{E}_{q^*}[U] - \mathbb{E}_p[U]
+= \frac{\mathbb{E}_p[WU] - \mathbb{E}_p[W]\,\mathbb{E}_p[U]}{\mathbb{E}_p[W]}$$
+
+3. The numerator is the definition of the covariance, Cov_p(W, U) = E_p[WU] - E_p[W] E_p[U]. ∎
+
+It only needs W ≥ 0 and E_p[W] > 0, which holds because W is an exponential. E_p[W] > 0 also means that
+the sign of the change is the sign of the covariance.
+
+*Example:* two equally likely segments with cost U = 10 and 0 and weight W = 1 and 3. The data average is
+E_p[U] = 5. The weighted average is (1·10 + 3·0)/(1 + 3) = 2.5, so the change is -2.5. By the formula:
+E_p[WU] = 5, E_p[W] = 2, Cov = 5 - 2·5 = -5, and -5/2 = -2.5.
 
 **The reweighted data is safer exactly when the weight W is positively correlated with low cost.** This
 is an identity, not a bound. It applies to LfP, LfN and LfPN alike, and shows what the embedding has to
