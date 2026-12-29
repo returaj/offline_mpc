@@ -4,7 +4,8 @@ safecl_traj_jax_vmap.py -- several seeds of safecl_traj_jax.py in ONE process (j
     python -um dsrl_model.model_free.safecl_traj_jax_vmap <same flags as safecl_traj_jax> --seeds 0 1 2
 
 `--algo safecl_traj_jax_simple` runs safecl_traj_jax_simple.py instead: its own train_n_steps, build_seed,
-log_chunk, finish_seed and apply_best_hparams are used. Without --algo nothing changes.
+log_chunk, finish_seed and apply_best_hparams are used; same for `--algo safecl_traj_jax_value`.
+Without --algo nothing changes.
 
 What is the same as running safecl_traj_jax.py once per seed:
   * every training computation: `train_n_steps` (and everything it calls) is imported from
@@ -685,7 +686,9 @@ def _pop_algo(argv):
         return argv, "safecl_traj_jax"
     i = argv.index("--algo")
     name = argv[i + 1] if i + 1 < len(argv) else None
-    assert name in ("safecl_traj_jax", "safecl_traj_jax_simple"), f"unknown --algo {name}"
+    assert name in (
+        "safecl_traj_jax", "safecl_traj_jax_simple", "safecl_traj_jax_value"
+    ), f"unknown --algo {name}"
     return argv[:i] + argv[i + 2 :], name
 
 

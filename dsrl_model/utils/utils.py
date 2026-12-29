@@ -169,8 +169,9 @@ def single_agent_args():
         {
             "name": "--gamma",
             "type": float,
-            "default": None,  # 1e-3 performs better
-            "help": "hyperparameter lambda value",
+            "default": None,  # None: the default of the algorithm, 0.9
+            "help": "discount over the steps of a segment in the policy BC loss "
+            "(default 0.9; 1e-3 does not perform well)",
         },
         {
             "name": "--cost-weight-temp",
@@ -443,7 +444,8 @@ def single_agent_args():
             "help": "policy baseline type can be 'constant', 'softer_max', 'mean_std', "
             "'traj_rank' (safecl_traj: weight = exp(w / T) * exp(alpha * traj_score), "
             "traj_score in [-1, 1] is the percentile rank of the segment's trajectory "
-            "by its mean union weight; --alpha is the trajectory strength)",
+            "by its mean union weight; --alpha is the trajectory strength), "
+            "'later_mean', 'value' (safecl_traj_jax_value only, see its docstring)",
         },
         {
             "name": "--policy-weight-type",
@@ -584,6 +586,34 @@ def single_agent_args():
             "decay the preference weight by lmbda) every N steps. Default: the interval "
             "is set by the bimodality of the union scores. The warmup interval is "
             "the same in both cases",
+        },
+        # ---- safecl_traj_jax_value options (--policy-baseline-type value) ----
+        {
+            "name": "--value-gamma",
+            "type": float,
+            "default": None,
+            "help": "safecl_traj_jax_value: per-step discount g of the value; the value "
+            "H steps later is multiplied by g^H (0: no bootstrapping)",
+        },
+        {
+            "name": "--value-expectile",
+            "type": float,
+            "default": None,
+            "help": "safecl_traj_jax_value: expectile of the value regression; > 0.5 "
+            "leans towards the better continuations seen from a state",
+        },
+        {
+            "name": "--value-traj-mix",
+            "type": float,
+            "default": None,
+            "help": "safecl_traj_jax_value: share of the later-segment mean in the reward, "
+            "r = (1 - mix) * segment weight + mix * mean weight of this and later segments",
+        },
+        {
+            "name": "--value-lr",
+            "type": float,
+            "default": None,
+            "help": "safecl_traj_jax_value: learning rate of the value model",
         },
     ]
     # Create argument parser
