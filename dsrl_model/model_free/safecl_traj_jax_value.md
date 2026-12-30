@@ -1,13 +1,13 @@
 # Policy baseline types in `safecl_traj_jax_value.py`
 
 `--policy-baseline-type` decides **how strongly the policy imitates each union segment**.
-Everything else (embedding training, network, optimiser) is the same for all three types.
+Everything else (embedding training, network, optimiser) is the same for all types.
 
 | Type | Question it asks about a segment | Extra network |
 |---|---|---|
 | `constant` | Is this segment good? | no |
 | `traj_rank` (default) | Is this segment good, and is its whole trajectory good? | no |
-| `value` | Does it go better from here than is usual for this state? | V(s) |
+| `value` | Is this segment good, and is the state it ends in good? | V(s) |
 
 ## 1. What all types share
 
@@ -39,10 +39,10 @@ $$
 ℓ is the behaviour cloning (BC) loss of one step and γ is `--gamma` (0.9). One number W_t
 multiplies all 50 steps of the segment. No gradient flows through W_t.
 
-**The three types differ only in W_t.** T is `--bc-weight-temp` and α is `--alpha`. By default
+**The types differ only in W_t.** T is `--bc-weight-temp` and α is `--alpha`. By default
 T = 0.2 and α = 2.5, except on AntRun, where T = 0.1 and α = 4.0.
 
-## 2. The three weights
+## 2. The weights
 
 ### `constant`
 
@@ -80,9 +80,14 @@ Every segment of a trajectory gets the same ρ. It is recomputed at every traini
 stored weights.
 
 **Weakness:** a bad start lowers the weight of a good ending, although the ending did not cause it.
-`value` avoids this: it judges a segment only by what follows from its first state.
+`value` avoids this: it uses only the segment itself and what follows it.
 
 ### `value`
+
+$$W_t = \exp\big(\min(w_t/T,\ 5)\big)\cdot\exp\big(\alpha\,V_{target}(s_{t+H})\big)$$
+
+This is `traj_rank` with the trajectory rank ρ_traj replaced by the learned value of the state the
+segment ends in. Steps 1 to 3 learn V, step 4 gives the weight.
 
 **Step 1: one-segment target.** The weight of this segment, plus how good the state 50 steps later is:
 
@@ -102,9 +107,9 @@ $$(1-g)V_{std}(s_t) = (1-g^H)\,w_t + g^H\,(1-g)V_{std}(s_{t+H})
 
 The factor (1 - g) in front of the last term is part of V, which is what the network learns.
 
-- Nothing else changes: all values and advantages are scaled by the same number, also with the expectile
-  loss. It only changes what T means.
-- V has the same range as w, so T and the clipping to [-1, 1] keep their meaning if g or H changes.
+- Nothing else changes: all values are scaled by the same number, also with the expectile loss. It only
+  changes what α means.
+- V has the same range as w, so α and the clipping to [-1, 1] keep their meaning if g or H changes.
 
 **Step 2: λ-return.** One segment is a noisy signal, and V is only an estimate. So we average the targets
 that use 1, 2, 3, ... real segments of the trajectory before switching to V. With N segments left
@@ -132,13 +137,10 @@ which is y_{t+H}. ∎
 | 1 | only the segments of this trajectory | no stitching in the target; a discounted average of the weights from here on |
 
 - All weights are positive and sum to 1, so y_t stays in [-1, 1].
-- With one fixed V in all places, y_t - V(s_t) is the GAE advantage with discount δ. In the code y_t uses
-  V_target, so this holds only approximately.
 - *End of the episode:* y_t = w_t means that the last weight is assumed to continue. A future of 0 would be
   the best outcome in LfN and the worst in LfP.
-- *Why 0.8:* on CarCircle2 (one checkpoint, no policy trained) the correlation of A with a lower future
-  cost was 0.25 for l = 0, 0.34 for 0.8 and 0.36 for 1. This test favours a large l, because it looks at the
-  same trajectory and cannot reward stitching. Treat 0.8 as a starting point for an ablation.
+- *Why 0.8:* a middle value between relying on V and relying on one trajectory. It has not been tuned
+  for this weight, so treat it as a starting point for an ablation.
 
 **Step 3: learn V with the expectile loss** (`update_value`). Let d be the error of V on one segment:
 
@@ -176,15 +178,31 @@ $$\theta_{target} \leftarrow 0.995\,\theta_{target} + 0.005\,\theta_V$$
 
 During warmup all weights are 0, so V and V_target are not trained.
 
-**Step 4: advantage and weight.**
+**Step 4: weight.** The formula at the top of this section, with two details:
 
-$$A_t = y_t - V(s_t), \qquad W_t = \exp\big(\min(A_t/T,\ 5)\big)$$
+- V_target is clipped to [-1, 1]. As in `traj_rank`, the second factor is outside the cap at 5.
+- *Last segment of a trajectory:* there is no s_{t+H}, so w_t is used in place of V, as in y_t = w_t.
 
-A_t > 0 means "better than usual from this state". α is not used.
+**Where it comes from.** With l = 0, the weight exp(y_t/T) splits into
 
-**Where stitching can come from:** V(s_{t+H}) is learned from every trajectory that visits similar
-states. A bad trajectory that reaches a state from which others did well can still get a high
-target. This has not been shown to help the policy yet.
+$$\exp(y_t/T) = \exp\big((1-\delta)\,w_t/T\big)\cdot\exp\big(\delta\,V_{target}(s_{t+H})/T\big)$$
+
+There, δ fixes how strongly w and V count. `value` sets the two strengths separately:
+
+| Weight (T = 0.2, δ = 0.605) | Factor of w | Factor of the second term |
+|---|---|---|
+| `traj_rank`, α = 2.5 | 5 | 2.5 (ρ_traj) |
+| exp(y_t/T), l = 0 (not a type in the code) | 2.0 | 3.0 (V) |
+| `value`, α = 2.5 | 5 | 2.5 (V) |
+| `value`, α = 1/T = 5 | 5 | 5 (V): w and V count equally |
+
+- δ = g^H still sets how far V looks ahead, but not how much V counts.
+- *Difference from `traj_rank`:* V looks only at what follows, and it can learn from other
+  trajectories that visit similar states. ρ_traj also counts what came before the segment.
+- *Why not subtract V(s_t)* (weight exp((y_t - V(s_t))/T)): this removes the part of the safety signal
+  that says a state is bad. It did worse in tests and was removed from the code.
+- *Decay:* V shrinks with λ^k like w, while the rank does not. Watch `Mean/value_next_std`: the second
+  term separates segments by about α times this number (in the exponent).
 
 ## 3. Worked example
 
@@ -207,54 +225,38 @@ the code.
 
 The good ending of X is nearly discarded (4.5), because X starts badly.
 
-**`value`** (l = 0.8, segments taken as H steps apart). The values V are made up for the example.
+**`value`.** The values V are made up for the example: V at the start of segments 2, 3, 4 is 0.3, 0.6, 0.7
+for X and 0.1, -0.6, -0.8 for Y. The last segment uses its own w.
 
-*First segment of X.* w = -0.9, -0.8, 0.6, 0.8. Suppose V at the start of segments 2, 3, 4 is 0.3, 0.6, 0.7,
-and V(s_t) = -0.4. Backwards from the last segment:
+| | V(s_{t+H}) | Policy weight W |
+|---|---|---|
+| X | 0.3, 0.6, 0.7, (0.8) | 0.02, 0.08, 116, 403 |
+| Y | 0.1, -0.6, -0.8, (-0.9) | 70, 7.4, 0.007, 0.001 |
+
+The good ending of X now counts fully, although X starts badly. The second segment of Y counts less than
+with `traj_rank` (7.4 instead of 33), because it leads to a bad state.
+
+*Target of V for the first segment of X* (l = 0.8, segments H steps apart), backwards from the last one:
 
 - y_4 = 0.8
 - y_3 = 0.395 × 0.6 + 0.605 × (0.2 × 0.7 + 0.8 × 0.8) = 0.71
 - y_2 = 0.395 × (-0.8) + 0.605 × (0.2 × 0.6 + 0.8 × 0.71) = 0.10
 - y_1 = 0.395 × (-0.9) + 0.605 × (0.2 × 0.3 + 0.8 × 0.10) = -0.27
-- A = -0.27 - (-0.4) = 0.13 and W = exp(0.13 / 0.2) = 1.9
 
-The segment is bad, but the result is better than usual for this poor state, so it is imitated.
+## 4. Trajectory BC or single-step BC?
 
-*First segment of Y.* w = 0.8, 0.7, -0.6, -0.9. Suppose V at segments 2, 3, 4 is 0.1, -0.6, -0.8, and
-V(s_t) = 0.4. The same steps give y_1 = 0.25, so A = 0.25 - 0.4 = -0.15 and W = 0.46.
+**Keep trajectory BC with γ = 0.9, for all types.** w_t scores the 50 steps together, and V(s_{t+H}) scores
+the state that all 50 steps lead to. So weighting the segment as a whole is natural.
 
-The segment is good, but the result is worse than usual for this good state, so it counts less.
-
-## 4. Does `value` need trajectory BC?
-
-**The maths does not need it, but the evidence so far favours keeping it.** By the definition of A_t,
-single state-action BC is the natural loss for `value`:
-
-$$L_\pi = \frac{1}{B}\sum_t \exp\big(\min(A_t/T,\ 5)\big)\;\ell(s_t, a_t)$$
-
-### Why
-
-A_t compares what followed (s_t, a_t) with what is usual **from s_t**. It is a noisy estimate of how
-good a_t was in s_t. It says nothing specific about a_{t+10} in s_{t+10}; that action has its own
-advantage, A_{t+10}.
-
-Trajectory BC still gives A_t's weight to a_{t+10}. Collect all terms that contain one step n:
+Trajectory BC can also be read as single-step BC with a smoothed weight. Collect all terms that contain
+one step n:
 
 $$
 \sum_t W_t\sum_{j}\gamma^j\,\ell_{t+j} \;=\; \sum_n \Big(\sum_{j}\gamma^{j}\,W_{n-j}\Big)\,\ell_n
 $$
 
-So trajectory BC **is already single-step BC**, but with a smoothed weight: the weight of action n
-is a discounted sum of W_n, W_{n-1}, W_{n-2}, ... These belong to segments that started **earlier**.
-With γ = 0.9, a step's own W_n makes up only about 10% of the sum, and about 65% comes from the
-latest 10 starts. An action is thus partly judged by what happened before it, which is what
-`value` is meant to avoid.
-
-There is also a reading in which trajectory BC **is** right for `value`: treat the 50 actions as one
-large action. A_t is then the advantage of that whole large action, and all 50 steps share it. Section
-5.4 uses this reading.
-
-### What single-step BC changes
+With γ = 0.9, a step's own W_n makes up only about 10% of the sum, and about 65% comes from the latest 10
+starts.
 
 | | Trajectory BC (now) | Single-step BC |
 |---|---|---|
@@ -263,39 +265,13 @@ large action. A_t is then the advantage of that whole large action, and all 50 s
 | Actions per update (batch 64) | 64 × 50, strongly correlated | 64 |
 | Last 50 steps of an episode | trained through earlier starts | **never trained**, no segment starts there |
 
-The last row matters most when episodes are short: 50 of 200 steps on AntRun, 50 of 500 on
-CarCircle2.
-
-### What we know from experiments
-
-`--gamma 1e-3` is practically single-step BC, and it does **not** perform well; the default is 0.9.
-This was not tested with `value`, so it does not settle the question here, but it is a warning that
-dropping the later steps can hurt. Possible reasons are the last three rows of the table: noisier
-weights, fewer actions per update, or the untrained episode end. Which one it is has not been tested.
-
-### For the other types
-
-- `traj_rank`: ρ is the same along the whole trajectory, so only the w_t part is smoothed.
-- `constant`: w_t scores the 50 steps together, so weighting the segment as a whole is natural.
-
-### How to do it
-
-1. **Recommended for now: keep trajectory BC with γ = 0.9.** A very small `--gamma` would give
-   single-step BC without a code change, but it is not recommended, see above.
-2. **Per-step version, not implemented:** keep the sampled segments, but give each of the 50 steps
-   its **own** advantage:
-
-$$L_\pi = \frac{1}{BH}\sum_t\sum_{j=0}^{H-1} \exp\big(\min(A_{t+j}/T,\ 5)\big)\;\ell(s_{t+j}, a_{t+j})$$
-
-   This keeps 64 × 50 actions per update. The w values are already stored, so the only extra cost is
-   evaluating V on more states. Steps in the last 50 of an episode have no A of their own; they can
-   reuse the A of the last segment, which covers them. This removes the last two drawbacks in the
-   table but not the noisier weights, so compare it with the default before switching.
+`--gamma 1e-3` is practically single-step BC, and it does **not** perform well. Possible reasons are the
+last three rows of the table; which one it is has not been tested.
 
 ## 5. Justification for the paper
 
 **Short answer.** Yes, there is a valid theory for the *form* of the loss: it is the exact solution of a
-KL-constrained improvement problem, projected onto the policy. It holds for all three types. It does
+KL-constrained improvement problem, projected onto the policy. It holds for all types. It does
 **not** prove that the policy is safe. That needs one more condition, which can be measured (5.3).
 
 Assumptions throughout: the embedding, and so w, is frozen; the loss is the negative log-likelihood
@@ -319,7 +295,7 @@ Staying close to p is what makes this suitable offline: q* never puts mass on se
 |---|---|---|
 | `constant` | w_t - α | α cancels in q* |
 | `traj_rank` | w_t + αT ρ_traj | two scores: segment and trajectory |
-| `value` | A_t | score relative to the state |
+| `value` | w_t + αT V(s_{t+H}) | two scores: segment and the state it ends in |
 
 The cap at 5 replaces the capped part of f by min(·, 5T), which is still a bounded score.
 
@@ -329,7 +305,7 @@ $$\min_q\ \mathrm{KL}(q\,\|\,p)\quad\text{s.t.}\quad \mathbb{E}_q[w]\ge c_1,\qua
 
 "Change the data as little as possible, while the average segment weight and the average rank reach
 c1 and c2." 1/T and α are the Lagrange multipliers of the two constraints. This explains why there are
-two factors and two hyperparameters.
+two factors and two hyperparameters. The same holds for `value`, with V(s_{t+H}) in place of ρ.
 
 ### 5.2 From q* to weighted BC with a discount
 
@@ -430,21 +406,20 @@ because an expectile never enlarges differences. So there is a unique V to conve
 many states). For τ = 0.5 this V is the same for every l, so l only trades bias against noise. For τ > 0.5 it
 depends on l: a larger l lets V lean more towards lucky trajectories.
 
-**V(s) as a normaliser.** Applying 5.1 separately to each start state with score y gives the weight
-exp((y - V*(s))/T) with V*(s) = T log E[e^{y/T} | s]. The learned V is a stand-in for V*. With pure
-single-step BC and no cap, V(s) cancels and changes only how much each state counts, not the best action.
+**Better segments in every state.** Treat the H actions as one large action u, executed as a whole.
+Applying 5.1 separately to each start state s gives q*(u|s) ∝ p(u|s) W. W never decreases when the
+score f = w + αT V(s_{t+H}) increases, so
 
-**Policy improvement.** Treat the H actions as one large action u, executed as a whole, and let Q(s,u) be
-the value of doing u and then following the data. Assume deterministic dynamics, τ = 0.5 and l = 0. Then
-y = Q(s,u), and W = exp((Q - V)/T) increases with Q, so
+$$\mathbb{E}_{u\sim q^*(\cdot|s)}[f] \ \ge\ \mathbb{E}_{u\sim p(\cdot|s)}[f]\quad\text{for every } s$$
 
-$$\mathbb{E}_{u\sim q^*(\cdot|s)}[Q(s,u)] \ \ge\ V(s)\quad\text{for every } s$$
+**Link to policy improvement.** For α = δ/((1-δ)T), 7.7 with the defaults, f is proportional to the
+one-segment target y (l = 0). With deterministic dynamics and τ = 0.5, y is the value of doing u and then
+following the data. By the standard policy improvement argument, the policy that plays such large
+actions then collects at least as much discounted preference weight as the data policy.
 
-By the standard policy improvement argument, the policy that plays such large actions collects at least as
-much discounted preference weight as the data policy.
-
-**Gap to the code:** we use τ = 0.7 and l = 0.8, and a policy that picks one action at a time. The result
-motivates the method; it is not a guarantee for it.
+**Gap to the code:** we use α = 2.5, τ = 0.7 and l = 0.8, and a policy that picks one action at a time. A
+smaller α gives the future less weight than the discount δ would. The result motivates the method; it is
+not a guarantee for it.
 
 ### 5.5 What cannot be claimed
 
@@ -457,7 +432,7 @@ motivates the method; it is not a guarantee for it.
 - **The rank is a design choice.** The theory accepts any f. It does not say that ρ_traj is the
   best one; that is for the ablation.
 - **Not a new principle.** Exponentially weighted BC from a KL constraint is known (REPS, MARWIL, AWR,
-  AWAC, IQL), and so are the λ-return and GAE. What is ours is where f comes from
+  AWAC, IQL), and so is the λ-return. What is ours is where f comes from
   (weights propagated from few labels, no reward or cost) and the two-constraint form with the
   trajectory rank.
 
@@ -478,15 +453,15 @@ Draft text for Section 4.2, for `traj_rank`:
 > correlated with cost, which we verify empirically.
 
 Related work, listed from memory, so check each entry before citing: REPS (Peters et al., 2010); MARWIL
-(Wang et al., 2018); TD(λ) (Sutton, 1988); GAE (Schulman et al., 2016); AWR
+(Wang et al., 2018); TD(λ) (Sutton, 1988); AWR
 (Peng et al., 2019); AWAC (Nair et al., 2020); IQL (Kostrikov et al., 2022); expectiles (Newey and Powell, 1987); BC compounding error (Ross and Bagnell, 2010); limits of
 outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022; Paster et al., 2022).
 
 ## 6. Practical notes
 
-- **Labelled positives.** Their weight uses w = 1 and ρ = 1 (`value`: A = 1). By default they are
+- **Labelled positives.** Their weight uses w = 1 and ρ = 1 (`value`: V = 1). By default they are
   **only logged**; the policy trains on them only with `--pi-pos-grad`.
-- **Decay.** As λ^k gets small, w and A shrink and exp(w/T) and exp(A/T) approach 1. `traj_rank`
+- **Decay.** As λ^k gets small, w and V shrink and exp(w/T) and exp(αV) approach 1. `traj_rank`
   still separates segments through ρ. `value` has no rank, so it drifts towards plain BC.
   How small λ^k gets depends on `--lmbda` **and** on the refresh interval, so choose them together.
   λ^k after 1M steps, with 50K warmup steps:
@@ -500,17 +475,20 @@ outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022;
   would hardly count more than late ones. A segment keeps its largest weight while it stays in a sink, so
   the small values apply to late entries and to segments outside both sinks. Without
   `--embd-fixed-freq` the interval changes during training; check `Mean/decay_weight`. For `value`, also
-  watch `Mean/value_adv_std`: if it falls well below T, lower T first.
-- **Evidence so far.** Only correctness checks and one offline study on CarCircle2 (one seed).
-  No policy has been trained to completion with `value`.
+  watch `Mean/value_next_std`: if α times it falls well below 1, V hardly separates segments any more.
+- **Evidence so far.** No policy has been trained to completion with `value`. Small CPU tests with a fixed
+  embedding, V and weights (2 seeds, limit 10) gave an average cost of 10.8 on DroneCircle and 18.3 on
+  AntCircle, against 14.0 and 16.4 for `traj_rank` (4 runs each, 2 of them without negative segments, which
+  hold under 1% of the weight). The seeds differ by up to 10, so this shows no clear gain yet.
 
 | Flag | Default | Used by |
 |---|---|---|
 | `--bc-weight-temp` (T) | 0.2 (AntRun 0.1) | all |
-| `--alpha` (α) | 2.5 (AntRun 4.0) | all except `value` |
+| `--alpha` (α) | 2.5 (AntRun 4.0) | all; in `value` it is the strength of V |
 | `--gamma` (γ) | 0.9 | all, inside the BC loss |
 | `--lmbda` (λ) | 0.99 | all |
 | `--embd-neg-rho` (ρ) | 1 | all, inside the embedding loss (section 7) |
+| `--pi-obs-noise` (σ) | 0 | all, inside the BC loss (section 8) |
 | `--value-gamma` (g) | 0.99 | `value` |
 | `--value-expectile` | 0.7 | `value` |
 | `--value-lambda` (l) | 0.8 | `value` |
@@ -581,3 +559,28 @@ been run yet.
 **What to watch** (logged only when ρ < 1): `Mean/embd_neg_low_score`, the segments that are used, and
 `Mean/embd_neg_rest_score`, the ones left out. The left out ones should rise well above -1. If both stay
 near -1, ρ has no effect.
+
+## 8. Noise on the policy observations (`--pi-obs-noise`)
+
+Small errors of the policy add up over an episode and can take it to states the data does not cover. With
+σ > 0 the policy learns to take the dataset action from slightly shifted states:
+
+$$L_\pi = \frac{1}{B}\sum_t W_t \sum_{j=0}^{H-1}\gamma^j\,\ell(s_{t+j}+\epsilon_{t+j},\ a_{t+j}),
+\qquad \epsilon \sim \mathcal{N}(0, \sigma^2 I)$$
+
+- New noise is drawn at every step. The actions stay the dataset ones.
+- σ is in units of the normalised observations, so `--normalize-observation true` is required.
+- Only the policy loss changes. The embedding, the weights W_t and V see the original observations.
+
+**It did not help in a quick test** on CarCircle2 (small policy trained on the `traj_rank` weights, one
+training run per row, 20 episodes, ± standard error):
+
+| σ | Policy cost | Reward |
+|---|---|---|
+| 0 | 172 ± 20 | 19.5 |
+| 0.05 | 225 ± 20 | 20.4 |
+| 0.1 | 189 ± 14 | 20.1 |
+| 0.2 | 246 ± 15 | 21.4 |
+| 0.5 | 297 ± 15 | 21.3 |
+
+The default is therefore 0.

@@ -445,7 +445,8 @@ def single_agent_args():
             "'traj_rank' (safecl_traj: weight = exp(w / T) * exp(alpha * traj_score), "
             "traj_score in [-1, 1] is the percentile rank of the segment's trajectory "
             "by its mean union weight; --alpha is the trajectory strength), "
-            "'value' (safecl_traj_jax_value only, see its docstring)",
+            "'value' (safecl_traj_jax_value only: weight = exp(w / T) * "
+            "exp(alpha * V(s_{t+H})), see its docstring)",
         },
         {
             "name": "--policy-weight-type",

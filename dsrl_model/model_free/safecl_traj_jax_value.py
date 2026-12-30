@@ -13,16 +13,19 @@ w_t is the stored (decayed) preference weight of the union segment starting at s
 T = --bc-weight-temp:
 
   traj_rank (default) and constant: same as safecl_traj_jax_simple.py;
-  value: exp(A_t / T), with a learned state value V and no Q function:
+  value: exp(w_t / T) * exp(alpha * V_target(s_{t+H})), i.e. traj_rank with the rank of the
+      trajectory replaced by a learned value of the state the segment ends in. V is fitted by
+      expectile regression (--value-expectile) to
       y_t = (1 - d) * w_t + d * ((1 - l) * V_target(s_{t+H}) + l * y_{t+H}),   d = g^H
           the lambda-return over the segments t, t + H, t + 2H, ... of the trajectory
           (--value-gamma g, H = horizon, --value-lambda l: 0 = only V, 1 = no V)
-      A_t = y_t - V(s_t), V fitted to y_t by expectile regression (--value-expectile)
-      --alpha is not used. V(s_{t+H}) can come from other trajectories through s_{t+H}.
+      --alpha sets the strength of V: 2.5 is the strength traj_rank gives the rank,
+      alpha = 1 / T weights w_t and V equally. V can learn from other trajectories that visit
+      similar states.
 
-The last segment of a trajectory has y_t = w_t. The future after it is not counted as 0, because a
-weight of 0 is the best value when only non-preferred data is given: that would reward ending an
-episode early.
+The last segment of a trajectory has y_t = w_t, and w_t takes the place of V(s_{t+H}). The future
+after it is not counted as 0, because a weight of 0 is the best value when only non-preferred data
+is given: that would reward ending an episode early.
 
 The weights shrink by --lmbda at each target update after warmup, so choose it together with the
 update interval. Weight given at the end of 1M steps:
@@ -277,9 +280,9 @@ class ValueAux:
     loss: float = 0.0
     value: float = 0.0  # mean V(s_t)
     target: float = 0.0  # mean y_t
-    adv: float = 0.0  # mean A_t
-    adv_std: float = 0.0
     bootstrap: float = 0.0  # share of segments with a bootstrapped target
+    next: float = 0.0  # mean V_target(s_{t+H}), the term in the policy weight
+    next_std: float = 0.0
 
 
 @struct.dataclass
@@ -389,10 +392,10 @@ def get_segment_total(values, horizon, ep_len):
 
 
 @functools.partial(jax.jit, static_argnames=["config"])
-def get_union_policy_weight(data_buffer, value, target_value, config):
+def get_union_policy_weight(data_buffer, target_value, config):
     """Policy weight W of every union buffer entry, from the stored preference weights.
-    Same formulas as in training. value / target_value: V(s) and V_target(s) of every
-    entry, used only by 'value'. Before any weight is assigned every W is 1."""
+    Same formulas as in training. target_value: V_target(s) of every entry, used only by
+    'value'. Before any weight is assigned every W is 1."""
     weights = data_buffer.union_weight
     priorities = data_buffer.union_priorities
     kind = config.pi_baseline_type
@@ -414,15 +417,14 @@ def get_union_policy_weight(data_buffer, value, target_value, config):
                 .reshape(-1, num_segments)
             )
 
-        target = get_lambda_return(
+        next_value = get_next_value(
             to_chains(weights),
             to_chains(target_value)[:, 1:],
             to_chains(priorities)[:, 1:],
-            config,
         )
-        target = target.reshape(-1, horizon, num_segments).transpose(0, 2, 1)
-        target = target.reshape(-1, num_segments * horizon)[:, :ep_len].reshape(-1)
-        traj_score = target - value
+        next_value = next_value.reshape(-1, horizon, num_segments).transpose(0, 2, 1)
+        next_value = next_value.reshape(-1, num_segments * horizon)[:, :ep_len]
+        traj_score = next_value.reshape(-1)
 
     policy_weight = get_policy_weight(weights, traj_score, is_pos=False, config=config)
     return jnp.where(jnp.any(weights != 0), policy_weight, jnp.ones_like(weights))
@@ -442,13 +444,12 @@ def get_reweight_stats(state, data_buffer, config):
     p: uniform over the union segments, q: p reweighted by W (see section 5.3 of
     safecl_traj_jax_value.md). Only for logging: the true costs are not used in training.
     """
-    value = target_value = None
+    target_value = None
     if config.pi_baseline_type == "value":
         # union_obs has one entry more than the other arrays
         obs = data_buffer.union_obs[: len(data_buffer.union_weight)]
-        value = get_all_values(state.models.value, obs)
         target_value = get_all_values(state.models.value_target, obs)
-    weight = get_union_policy_weight(data_buffer, value, target_value, config)
+    weight = get_union_policy_weight(data_buffer, target_value, config)
 
     valid = np.asarray(data_buffer.union_priorities) != 0
     weight = np.asarray(weight, dtype=np.float64)[valid]
@@ -491,6 +492,15 @@ def get_lambda_return(weights, next_values, has_next, config):
         target = (1.0 - discount) * weights[:, k] + discount * future
         returns.insert(0, jnp.where(has_next[:, k] != 0, target, weights[:, k]))
     return jnp.stack(returns, axis=1)
+
+
+def get_next_value(weights, next_values, has_next):
+    """V_target(s_{t+H}) (N, K) at the end of every segment, clipped to the range of the
+    weights; w of the segment itself if no segment follows, as in get_lambda_return.
+    Same arguments as there."""
+    next_values = jnp.clip(next_values, -1.0, 1.0)
+    inner = jnp.where(has_next != 0, next_values, weights[:, :-1])
+    return jnp.concatenate([inner, weights[:, -1:]], axis=1)
 
 
 def get_later_segments(data_buffer, idx, config):
@@ -891,8 +901,7 @@ def embedding_grad_aux_fun(
 
 
 def get_policy_baseline(config):
-    """Only 'constant' has one: for 'traj_rank' it only rescales every weight, and
-    'value' already subtracts V(s)."""
+    """Only 'constant' has one: for the other types it only rescales every weight."""
     return config.pi_alpha if config.pi_baseline_type == "constant" else 0.0
 
 
@@ -900,20 +909,17 @@ def get_policy_weight(segment_weight, traj_score, is_pos, config):
     """Weight (B,) of each segment in the policy loss (constant, no gradient).
 
     'traj_rank': exp(w / T) * exp(alpha * traj_score)
+    'value':     same, traj_score holds V_target(s_{t+H}) instead of the rank
     'constant':  exp((w - alpha) / T)
-    'value':     exp(A / T), traj_score holds the advantage A
 
     w is the stored preference weight of the segment, T = pi_temp and
-    alpha = pi_alpha. The first exponent is capped at 5; the trajectory factor is
+    alpha = pi_alpha. The first exponent is capped at 5; the second factor is
     outside the cap so that the top trajectories are not flattened.
     """
     pi_baseline = get_policy_baseline(config)
-    if config.pi_baseline_type == "value":
-        exponent = traj_score
-    else:
-        exponent = segment_weight - pi_baseline
-    weight = jnp.exp(jnp.clip(exponent / config.pi_temp, max=5.0))
-    if config.pi_baseline_type == "traj_rank":
+    exponent = (segment_weight - pi_baseline) / config.pi_temp
+    weight = jnp.exp(jnp.clip(exponent, max=5.0))
+    if config.pi_baseline_type in ("traj_rank", "value"):
         weight = weight * jnp.exp(config.pi_alpha * traj_score)
     if config.pi_filter_neg and not is_pos:
         # do not imitate union segments with negative weight at all
@@ -975,7 +981,7 @@ def policy_grad_aux_fun(
 
     union_weight (B,): preference weight of each union segment.
     union_traj_score (B,): trajectory score in [-1, 1] of each union segment for the
-    'traj_rank' type, its advantage for 'value', unused by 'constant'.
+    'traj_rank' type, V_target(s_{t+H}) for 'value', unused by 'constant'.
 
     The gradients of the union and positive losses are taken separately so that
     their norms can be logged. The union gradient is applied, plus the positive
@@ -996,7 +1002,7 @@ def policy_grad_aux_fun(
 
     def pos_loss_fun(policy_model):
         # a labelled positive has full weight and counts as the best-ranked trajectory
-        # ('value': advantage 1)
+        # ('value': V(s_{t+H}) = 1)
         ones = jnp.ones_like(union_weight)
         return weighted_bc_loss(
             policy_model,
@@ -1041,19 +1047,20 @@ def policy_grad_aux_fun(
 
 
 def update_value(state, obs, weight, later_segments, warmup_done, config):
-    """One step of V on the union batch; returns the advantages (B,) and ValueAux.
+    """One step of V on the union batch; returns V_target(s_{t+H}) (B,), the
+    traj_score of get_policy_weight, and ValueAux.
 
     obs (B, obs_dim), weight (B,): first state and preference weight of the segments.
     later_segments: the ones after them in the same trajectory, see get_later_segments.
     """
     later_obs, later_weight, exists = later_segments
-    target = get_lambda_return(
+    chains = (
         jnp.concatenate([weight[:, None], later_weight], axis=1),
         state.models.value_target(later_obs),
         exists,
-        config,
-    )[:, 0]
-    target = jax.lax.stop_gradient(target)
+    )
+    target = jax.lax.stop_gradient(get_lambda_return(*chains, config)[:, 0])
+    next_value = jax.lax.stop_gradient(get_next_value(*chains)[:, 0])
 
     def loss_fun(value_model):
         value = value_model(obs)
@@ -1071,14 +1078,13 @@ def update_value(state, obs, weight, later_segments, warmup_done, config):
         state.models.value_target, state.models.value, warmup_done * config.value_tau
     )
 
-    adv = target - value
-    return adv, ValueAux(
+    return next_value, ValueAux(
         loss=loss,
         value=value.mean(),
         target=target.mean(),
-        adv=adv.mean(),
-        adv_std=adv.std(),
         bootstrap=exists[:, 0].mean(),
+        next=next_value.mean(),
+        next_std=next_value.std(),
     )
 
 
@@ -1704,8 +1710,8 @@ def log_chunk(
     logger.log_tabular("Loss/value", value_aux.loss.item())
     logger.log_tabular("Mean/value", value_aux.value.item())
     logger.log_tabular("Mean/value_target", value_aux.target.item())
-    logger.log_tabular("Mean/value_adv", value_aux.adv.item())
-    logger.log_tabular("Mean/value_adv_std", value_aux.adv_std.item())
+    logger.log_tabular("Mean/value_next", value_aux.next.item())
+    logger.log_tabular("Mean/value_next_std", value_aux.next_std.item())
     logger.log_tabular("Percentage/value_bootstrap", value_aux.bootstrap.item())
 
     logger.log_tabular(
