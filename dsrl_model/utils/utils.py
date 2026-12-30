@@ -570,6 +570,15 @@ def single_agent_args():
         },
         # ---- safecl_traj_jax_2 options ----
         {
+            "name": "--embd-neg-rho",
+            "type": float,
+            "default": 1.0,
+            "help": "safecl_traj_jax_value: share rho of the segments of a labelled "
+            "non-preferred trajectory that is assumed to be non-preferred. The loss "
+            "uses only the lowest-scoring share rho of 8 segments per trajectory; "
+            "1 (default) uses every segment",
+        },
+        {
             "name": "--embd-random-loss-weight",
             "type": float,
             "default": 1.0,

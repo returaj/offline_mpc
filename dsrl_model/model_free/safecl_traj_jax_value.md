@@ -510,7 +510,74 @@ outcome-conditioned learning under random dynamics (Brandfonbrener et al., 2022;
 | `--alpha` (α) | 2.5 (AntRun 4.0) | all except `value` |
 | `--gamma` (γ) | 0.9 | all, inside the BC loss |
 | `--lmbda` (λ) | 0.99 | all |
+| `--embd-neg-rho` (ρ) | 1 | all, inside the embedding loss (section 7) |
 | `--value-gamma` (g) | 0.99 | `value` |
 | `--value-expectile` | 0.7 | `value` |
 | `--value-lambda` (l) | 0.8 | `value` |
 | `--value-lr` | 3e-4 | `value` |
+
+## 7. Embedding loss: not every negative segment is bad (`--embd-neg-rho`)
+
+This changes how the segment scores s are learned, not the policy weights. ρ here is a share of
+segments. It is not the trajectory rank ρ_traj of section 2.
+
+### Assumption
+
+Every segment of a preferred trajectory is preferred. A non-preferred trajectory is only known to contain
+**at least a share ρ** of non-preferred segments, and we do not know which ones.
+
+### Loss
+
+$$L_{embd} = L_{pos} + L_{neg} + L_{union} + c_{rand}\,L_{rand}$$
+
+Only L_neg changes. For a non-preferred trajectory with segments τ_1, ..., τ_N:
+
+$$L_{neg} = \min_{z}\ \frac{1}{\rho N}\sum_{i=1}^{N} z_i\,\big(s(\tau_i)+1\big)^2
+\quad\text{s.t.}\quad \sum_i z_i = \rho N,\ \ 0\le z_i\le 1$$
+
+- z_i says how much segment i is treated as non-preferred.
+- **Solution:** z = 1 for the ρN lowest scores and 0 for the rest. Since s ≥ -1, (s+1)² grows with s,
+  so the lowest scores are the cheapest choice.
+- "At least ρ" is Σz_i ≥ ρN. The minimum is then always at equality.
+- z is treated as fixed in the gradient, which is exact for a minimum over z.
+- Segments with z = 0 get **no label**. They are not called preferred.
+- ρ = 1 gives the usual loss on all segments.
+
+This is multiple-instance learning: the label belongs to the trajectory, not to each segment.
+
+### In the code
+
+A trajectory has hundreds of overlapping segments, so the sum is estimated from K = 8 random ones
+(`NEG_GROUP`). A batch of 64 holds 8 trajectories with 8 segments each (`get_neg_group_idxs`). With the
+sorted scores s_(1) ≤ ... ≤ s_(K) of one trajectory (`get_neg_share_loss`):
+
+$$L_{neg}(\tau) = \frac{1}{\rho K}\sum_{r=1}^{K} z_r\,\big(s_{(r)}+1\big)^2,\qquad
+z_r = \mathrm{clip}(\rho K - r + 1,\ 0,\ 1)$$
+
+The clip gives the last segment a fractional weight when ρK is not a whole number.
+
+*Example:* K = 4, ρ = 0.5, scores -0.9, -0.6, 0.2, 0.7. Only the first two are used:
+L = (0.01 + 0.16) / 2 = 0.085. With ρ = 1 it is 1.13.
+
+With ρ = 1 the old sampling is kept, so earlier results are reproduced. ρ must be at least 1/8. Without
+labelled negatives (LfP) it has no effect.
+
+### When it helps
+
+It relies on the lowest-scoring segments really being the bad ones. If the model cannot rank the segments
+inside a non-preferred trajectory, ρ < 1 only throws away correct labels. A quick test with a small model
+(no sinks, no policy, 3 seeds; AUC of finding low-cost segments in unseen trajectories):
+
+| ρ | AntRun | CarCircle2 |
+|---|---|---|
+| 1 | 0.71 | 0.65 |
+| 0.75 | 0.72 | 0.63 |
+| 0.5 | 0.73 | 0.60 |
+
+On AntRun the zero-cost segments of the negatives moved from -0.81 to -0.10 with ρ = 0.5, and the high-cost
+ones stayed at -0.87. On CarCircle2 both moved together, so nothing was separated. Full training has not
+been run yet.
+
+**What to watch** (logged only when ρ < 1): `Mean/embd_neg_low_score`, the segments that are used, and
+`Mean/embd_neg_rest_score`, the ones left out. The left out ones should rise well above -1. If both stay
+near -1, ρ has no effect.

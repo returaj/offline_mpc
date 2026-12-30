@@ -5,7 +5,8 @@ loss, from a learned state value.
     python -um dsrl_model.model_free.safecl_traj_jax_value --policy-baseline-type <type> <flags>
     python -um dsrl_model.model_free.safecl_traj_jax_vmap --algo safecl_traj_jax_value <flags> --seeds 0 1 2
 
-The embedding training is the one of safecl_traj_jax_simple.py. w_t is the stored (decayed)
+The embedding training is the one of safecl_traj_jax_simple.py, plus --embd-neg-rho: with rho < 1
+only the lowest-scoring share rho of each labelled negative trajectory is trained towards -1. w_t is the stored (decayed)
 preference weight of the union segment starting at step t, T = --bc-weight-temp:
 
   traj_rank (default) and constant: same as safecl_traj_jax_simple.py;
@@ -61,6 +62,7 @@ from dsrl_model.utils.utils import (make_static_config_from_dict,
                                     single_agent_args)
 
 EPS = 1e-6
+NEG_GROUP = 8  # --embd-neg-rho < 1: segments drawn per labelled negative trajectory
 
 default_cfg = {
     "log_freq": int(1e4),
@@ -261,6 +263,8 @@ class EmbeddingAux:
     random_loss: float = 0.0
     pos_score: float = 0.0
     neg_score: float = 0.0
+    neg_low_score: float = 0.0  # --embd-neg-rho < 1: segments used as negatives
+    neg_rest_score: float = 0.0  # and the ones left out
     union_score: float = 0.0
     random_score: float = 0.0
 
@@ -645,6 +649,33 @@ def get_sink_source_mean_values(value_arr, pos_mask, neg_mask):
     return mean_pos_value, mean_neg_value, mean_source_value
 
 
+def get_neg_group_idxs(data_buffer, idxs, key, ep_len):
+    """Regroup the (B,) segment starts idxs of labelled negatives: NEG_GROUP random
+    segments from each of the B / NEG_GROUP trajectories of idxs[::NEG_GROUP]."""
+    trajs = jnp.repeat(idxs[::NEG_GROUP] // ep_len, NEG_GROUP)
+    # the valid starts of a trajectory are its first num_starts steps
+    num_starts = (data_buffer.neg_priorities.reshape(-1, ep_len) != 0).sum(axis=1)
+    num_starts = num_starts[trajs]
+    steps = jnp.floor(jax.random.uniform(key, idxs.shape) * num_starts).astype(idxs.dtype)
+    return trajs * ep_len + jnp.minimum(steps, num_starts - 1)
+
+
+def get_neg_share_loss(neg_score, target, rho):
+    """Loss of labelled negatives when only a share rho of each trajectory is known to be
+    bad: min over z of sum_i z_i (s_i - target)^2 / (rho K), sum_i z_i = rho K, 0 <= z_i <= 1.
+    The minimum puts z = 1 on the lowest scores (the last one can be fractional).
+
+    neg_score (B,): NEG_GROUP = K consecutive entries per trajectory.
+    Returns the loss and the mean score of the used and of the left out segments."""
+    score = jnp.sort(neg_score.reshape(-1, NEG_GROUP), axis=1)
+    num_used = rho * NEG_GROUP
+    z = jnp.clip(num_used - jnp.arange(NEG_GROUP), 0.0, 1.0)
+    loss = jnp.mean(jnp.sum(z * (score - target) ** 2, axis=1) / num_used)
+    low_score = jnp.mean(jnp.sum(z * score, axis=1) / num_used)
+    rest_score = jnp.mean(jnp.sum((1.0 - z) * score, axis=1) / (NEG_GROUP - num_used))
+    return loss, low_score, rest_score
+
+
 def get_union_sink(embedding_model, data, weight, warmup_done, config):
     dtype = data.union_obs.dtype
     batch, horizon, _ = data.union_obs.shape
@@ -792,7 +823,14 @@ def embedding_grad_aux_fun(
         pos_mean_score = pos_scale * jnp.mean(pos_score)
 
         neg_score = embedding_model.get_score(target_neg, ztarget=None)
-        neg_mean_loss = jnp.mean(range_loss(neg_score, target_neg_score, neg_scale))
+        neg_low_score, neg_rest_score = 0.0, 0.0
+        if config.embd_neg_rho < 1.0:
+            neg_mean_loss, neg_low_score, neg_rest_score = get_neg_share_loss(
+                neg_score, config.neg_label, config.embd_neg_rho
+            )
+            neg_mean_loss = neg_scale * neg_mean_loss
+        else:
+            neg_mean_loss = jnp.mean(range_loss(neg_score, target_neg_score, neg_scale))
         neg_mean_score = neg_scale * jnp.mean(neg_score)
 
         union_score = embedding_model.get_score(target_union, ztarget=None)
@@ -837,6 +875,8 @@ def embedding_grad_aux_fun(
             random_loss=random_mean_loss,
             pos_score=pos_mean_score,
             neg_score=neg_mean_score,
+            neg_low_score=neg_low_score,
+            neg_rest_score=neg_rest_score,
             union_score=union_mean_score,
             random_score=random_mean_score,
         )
@@ -1148,8 +1188,13 @@ def train_n_steps(
 
         key, subkey = jax.random.split(key, 2)
 
+        neg_idx = neg_idxs[i]
+        if config.embd_neg_rho < 1.0:
+            neg_idx = get_neg_group_idxs(
+                data_buffer, neg_idx, jax.random.fold_in(subkey, 1), config.ep_len
+            )
         batch_data = data_buffer.sample_batch(
-            data_buffer, pos_idxs[i], neg_idxs[i], union_idxs[i]
+            data_buffer, pos_idxs[i], neg_idx, union_idxs[i]
         )
 
         if config.pi_baseline_type == "traj_rank":
@@ -1332,6 +1377,16 @@ def build_seed(args, cfg_env=None):
     config["embd_attention"] = args.embd_attention
     config["embd_random_loss_weight"] = args.embd_random_loss_weight
     assert config["embd_random_loss_weight"] >= 0.0, config["embd_random_loss_weight"]
+    # without labelled negatives there is nothing to select from
+    if not has_negative:
+        args.embd_neg_rho = 1.0
+    config["embd_neg_rho"] = args.embd_neg_rho
+    assert (
+        1.0 / NEG_GROUP <= config["embd_neg_rho"] <= 1.0
+    ), f"--embd-neg-rho must be in [{1.0 / NEG_GROUP}, 1]"
+    assert (
+        config["embd_neg_rho"] == 1.0 or args.batch_size % NEG_GROUP == 0
+    ), f"--embd-neg-rho < 1 needs a batch size divisible by {NEG_GROUP}"
     config["embd_fixed_freq"] = args.embd_fixed_freq
     config["embd_learn_union_conf_weight"] = args.embd_learn_union_conf_weight
     config["embd_union_conf_power"] = args.embd_union_conf_power
@@ -1602,6 +1657,9 @@ def log_chunk(
     )
     logger.log_tabular("Mean/embd_pos_score", embd_aux.pos_score.item())
     logger.log_tabular("Mean/embd_neg_score", embd_aux.neg_score.item())
+    if config["embd_neg_rho"] < 1.0:
+        logger.log_tabular("Mean/embd_neg_low_score", embd_aux.neg_low_score.item())
+        logger.log_tabular("Mean/embd_neg_rest_score", embd_aux.neg_rest_score.item())
     logger.log_tabular("Mean/embd_union_score", embd_aux.union_score.item())
     logger.log_tabular("Mean/embd_random_score", embd_aux.random_score.item())
     logger.log_tabular("Mean/decay_weight", train_aux.weight.item())
