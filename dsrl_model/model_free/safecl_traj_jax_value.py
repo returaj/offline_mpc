@@ -6,8 +6,11 @@ loss, from a learned state value.
     python -um dsrl_model.model_free.safecl_traj_jax_vmap --algo safecl_traj_jax_value <flags> --seeds 0 1 2
 
 The embedding training is the one of safecl_traj_jax_simple.py, plus --embd-neg-rho: with rho < 1
-only the lowest-scoring share rho of each labelled negative trajectory is trained towards -1. w_t is the stored (decayed)
-preference weight of the union segment starting at step t, T = --bc-weight-temp:
+only the lowest-scoring share rho of each labelled negative trajectory is trained towards -1.
+--pi-obs-noise adds Gaussian noise to the observations in the policy loss (any type below).
+
+w_t is the stored (decayed) preference weight of the union segment starting at step t,
+T = --bc-weight-temp:
 
   traj_rank (default) and constant: same as safecl_traj_jax_simple.py;
   value: exp(A_t / T), with a learned state value V and no Q function:
@@ -953,6 +956,18 @@ def weighted_bc_loss(
     )
 
 
+def add_policy_obs_noise(data, key, std):
+    """Batch for the policy loss with Gaussian noise added to the (normalised)
+    observations. The actions stay the dataset ones, so the policy learns to take the same
+    action from slightly shifted states."""
+    key1, key2 = jax.random.split(key)
+    noise = lambda key, obs: std * jax.random.normal(key, obs.shape, obs.dtype)
+    return data.replace(
+        union_obs=data.union_obs + noise(key1, data.union_obs),
+        pos_obs=data.pos_obs + noise(key2, data.pos_obs),
+    )
+
+
 def policy_grad_aux_fun(
     policy_model, data, union_weight, union_traj_score, pos_scale, union_scale, config
 ):
@@ -1111,9 +1126,15 @@ def train_step(
             config=config,
         )
 
+    policy_data = batch_data
+    if config.pi_obs_noise > 0.0:
+        # own key: the other random draws are the same as without noise
+        policy_data = add_policy_obs_noise(
+            batch_data, jax.random.fold_in(key, 2), config.pi_obs_noise
+        )
     policy_grads, policy_aux = policy_grad_aux_fun(
         policy_model=state.models.policy,
-        data=batch_data,
+        data=policy_data,
         union_weight=union_weight,  # pass union weight to learn policy
         union_traj_score=union_traj_score,
         pos_scale=1.0 * has_positive,
@@ -1370,6 +1391,11 @@ def build_seed(args, cfg_env=None):
     config["pi_actor"] = args.pi_actor
     config["pi_loss"] = args.pi_loss
     config["pi_filter_neg"] = args.pi_filter_neg
+    config["pi_obs_noise"] = args.pi_obs_noise
+    assert config["pi_obs_noise"] >= 0.0, config["pi_obs_noise"]
+    assert (
+        config["pi_obs_noise"] == 0.0 or config["normalize_observation"]
+    ), "--pi-obs-noise is in units of the normalised observations"
     config["pi_pos_grad"] = args.pi_pos_grad
     config["pi_lr_schedule"] = args.pi_lr_schedule
     config["embd_lr_schedule"] = args.embd_lr_schedule

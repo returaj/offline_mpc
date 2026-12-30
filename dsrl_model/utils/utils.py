@@ -596,7 +596,7 @@ def single_agent_args():
             "is set by the bimodality of the union scores. The warmup interval is "
             "the same in both cases",
         },
-        # ---- safecl_traj_jax_value options (--policy-baseline-type value) ----
+        # ---- safecl_traj_jax_value options ----
         {
             "name": "--value-gamma",
             "type": float,
@@ -624,6 +624,14 @@ def single_agent_args():
             "type": float,
             "default": None,
             "help": "safecl_traj_jax_value: learning rate of the value model",
+        },
+        {
+            "name": "--pi-obs-noise",
+            "type": float,
+            "default": 0.0,
+            "help": "safecl_traj_jax_value: standard deviation of the Gaussian noise added "
+            "to the normalised observations in the policy loss only (default 0: none). "
+            "The embedding, the weights and V see the original observations",
         },
     ]
     # Create argument parser
