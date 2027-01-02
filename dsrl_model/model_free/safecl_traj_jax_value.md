@@ -79,6 +79,10 @@ are 0, 1, 2 and N - 1 = 2, so p = 0, 0.5, 1 and ρ = -1, 0, 1.
 Every segment of a trajectory gets the same ρ. It is recomputed at every training step from the
 stored weights.
 
+**Purpose.** What we want is to favour trajectories whose segments have a high weight on average, so
+w̄_i is the quantity of interest (5.1). The percentile only normalises it: the scale of w̄ differs
+between tasks and shrinks during training, and with the percentile α keeps the same meaning.
+
 **Weakness:** a bad start lowers the weight of a good ending, although the ending did not cause it.
 `value` avoids this: it uses only the segment itself and what follows it.
 
@@ -280,42 +284,91 @@ for a Gaussian policy with fixed variance. The paper's α is our T.
 
 ### 5.1 Where the exponential weight comes from
 
-Let σ be a segment, p(σ) the distribution of segments in the union data, and f(σ) a bounded score. We
-look for a segment distribution q that scores higher but stays close to the data:
+Let p(τ, σ) be the distribution of trajectories τ and their segments σ = τ_{t:t+H} in the union data:
+pick a trajectory, then a start step t. Let f(τ, σ) be a bounded score of a segment and the trajectory
+it comes from. We look for a distribution q that scores higher but stays close to the data:
 
-$$\max_q\ \mathbb{E}_q[f(\sigma)] - T\,\mathrm{KL}(q\,\|\,p)
-\quad\Longrightarrow\quad
-q^*(\sigma) = \frac{p(\sigma)\,e^{f(\sigma)/T}}{\mathbb{E}_p[e^{f/T}]}$$
+$$\max_q\ \mathbb{E}_{(\tau,\sigma)\sim q}[f(\tau,\sigma)]
+\quad\text{s.t.}\quad \mathrm{KL}(q\,\|\,p)\le\epsilon$$
 
-*Proof.* The objective equals T log E_p[e^{f/T}] - T KL(q ‖ q*), which is largest at q = q*. ∎
+With T > 0 the multiplier of the KL constraint, this is the same as maximising
+E_q[f] - T KL(q ‖ p), and the solution is
 
-Staying close to p is what makes this suitable offline: q* never puts mass on segments outside the data.
+$$q^*(\tau,\sigma) = \frac{p(\tau,\sigma)\,e^{f(\tau,\sigma)/T}}{\mathbb{E}_p[e^{f/T}]}$$
 
-| Type | f(σ) | Reading |
+*Proof.* E_q[f] - T KL(q ‖ p) equals T log E_p[e^{f/T}] - T KL(q ‖ q*), which is largest at q = q*. ∎
+
+We fix T instead of ε. Every T corresponds to one ε, namely the KL(q* ‖ p) it leads to. Staying close to
+p is what makes this suitable offline: q* never puts mass on segments outside the data.
+
+**q does not generate trajectories.** It only reweights the pairs (τ, σ) that are in the data. So an
+average over q of a quantity of the full trajectory, such as w̄(τ), is well defined, although only the
+segment σ is imitated later.
+
+| Type | f(τ, σ) | Reading |
 |---|---|---|
-| `constant` | w_t - α | α cancels in q* |
-| `traj_rank` | w_t + αT ρ_traj | two scores: segment and trajectory |
-| `value` | w_t + αT V(s_{t+H}) | two scores: segment and the state it ends in |
+| `constant` | w(σ) - α | α cancels in q* |
+| `traj_rank` | w(σ) + αT w̄(τ) | two scores: segment and trajectory |
+| `value` | w(σ) + αT V(s_{t+H}) | two scores: segment and the state it ends in |
 
-The cap at 5 replaces the capped part of f by min(·, 5T), which is still a bounded score.
+The cap at 5 replaces the capped part of f by min(·, 5T), which is still a bounded score. It never
+applies at T = 0.2, because w ≤ 1; at T = 0.1 it applies for w > 0.5.
 
-**`traj_rank`: T and α have a clear meaning.** The product exp(w/T)·exp(αρ) solves
+**`traj_rank`.** w̄(τ) is the average weight of the segments of τ. With η = αT the importance of the
+trajectory, the problem and its solution are
 
-$$\min_q\ \mathrm{KL}(q\,\|\,p)\quad\text{s.t.}\quad \mathbb{E}_q[w]\ge c_1,\quad \mathbb{E}_q[\rho]\ge c_2$$
+$$\max_q\ \mathbb{E}_q\big[w(\sigma) + \eta\,\bar w(\tau)\big]\ \ \text{s.t.}\ \ \mathrm{KL}(q\,\|\,p)\le\epsilon
+\quad\Longrightarrow\quad
+q^*(\tau,\sigma)\ \propto\ p(\tau,\sigma)\,e^{w(\sigma)/T}\,e^{\alpha\,\bar w(\tau)}$$
 
-"Change the data as little as possible, while the average segment weight and the average rank reach
-c1 and c2." 1/T and α are the Lagrange multipliers of the two constraints. This explains why there are
-two factors and two hyperparameters. The same holds for `value`, with V(s_{t+H}) in place of ρ.
+At T = 0.2, α = 2.5 means η = 0.5, and α = 5 means η = 1 (both scores count equally).
+
+*Gap to the code:* the code uses the percentile ρ_traj of section 2 in place of w̄(τ). It keeps the order
+of the trajectories but changes how strongly each one is weighted. The result above is exact for the code
+if w̄ is replaced by ρ_traj in it.
+
+**Same solution from two constraints.** The weights also solve
+
+$$\min_q\ \mathrm{KL}(q\,\|\,p)\quad\text{s.t.}\quad \mathbb{E}_q[w(\sigma)]\ge c_1,\quad \mathbb{E}_q[\bar w(\tau)]\ge c_2$$
+
+"Change the data as little as possible, while the average segment weight and the average trajectory
+weight reach c1 and c2." Here 1/T and α are the multipliers of the two constraints, which explains why there
+are two hyperparameters. Both hold for `value` too, with V(s_{t+H}) in place of w̄(τ).
 
 ### 5.2 From q* to weighted BC with a discount
 
-Let p_π be the segment distribution when π picks the actions. The start state and the dynamics do not
-depend on π, so in KL(q* ‖ p_π) only the action terms do:
+q* scores a segment together with its trajectory, but only the segment is imitated: w(σ) says that this
+segment is good, not that the rest of τ is. This is a design choice. It takes three steps.
 
-$$\min_\pi \mathrm{KL}(q^*\|\,p_\pi)
-\iff \min_\pi\ \mathbb{E}_{p}\Big[e^{f/T}\sum_{j=0}^{H-1} -\log\pi(a_{t+j}|s_{t+j})\Big]$$
+1. **Sum over the trajectories.** The trajectory becomes part of the weight of the segment:
 
-This is our loss with γ = 1. **The discount** is the same projection with a random segment length:
+$$q^*(\sigma)=\sum_\tau q^*(\tau,\sigma)
+\ \propto\ p(\sigma)\,e^{w(\sigma)/T}\;\mathbb{E}_{p(\tau|\sigma)}\big[e^{\alpha\bar w(\tau)}\big]$$
+
+2. **Match the policy to the segments, given their first state.** With P the dynamics, the policy
+   generates a segment with probability
+
+$$p_\pi(\sigma|s_t)=\prod_{j=0}^{H-1}\pi(a_{t+j}|s_{t+j})\,P(s_{t+j+1}|s_{t+j},a_{t+j})$$
+
+   P does not depend on π, so in the KL only the action terms do:
+
+$$\min_\pi\ \mathbb{E}_{s_t\sim q^*}\Big[\mathrm{KL}\big(q^*(\sigma|s_t)\,\|\,p_\pi(\sigma|s_t)\big)\Big]
+\iff \min_\pi\ \mathbb{E}_{\sigma\sim q^*}\Big[\sum_{j=0}^{H-1} -\log\pi(a_{t+j}|s_{t+j})\Big]$$
+
+3. **Write it over the data.** The average over p(τ|σ) joins p(σ) to p(τ, σ) again:
+
+$$\min_\pi\ \mathbb{E}_{(\tau,\sigma)\sim p}\Big[e^{w(\sigma)/T}\,e^{\alpha\bar w(\tau)}\sum_{j=0}^{H-1} -\log\pi(a_{t+j}|s_{t+j})\Big]$$
+
+This is our loss with γ = 1, and W = e^{w/T} e^{αw̄} is its weight. In the data every segment comes from one
+trajectory, so below we write W(σ) and q*(σ) for short. The same steps hold for `value`.
+
+**Why not imitate all of τ?** Then every step of τ gets the same total weight, q*(τ) = Σ_{σ∈τ} q*(τ, σ):
+
+$$\sum_{\sigma\in\tau}q^*(\tau,\sigma)\sum_{n=1}^{|\tau|}\log\pi(a_n|s_n)=q^*(\tau)\sum_{n=1}^{|\tau|}\log\pi(a_n|s_n)$$
+
+The bad parts of τ would be copied as strongly as the good ones, and the selection by w would be lost.
+
+**The discount** is the same projection with a random segment length:
 
 $$\sum_{j=0}^{H-1}\gamma^j \ell_{t+j} = \mathbb{E}_K\Big[\sum_{j=0}^{K}\ell_{t+j}\Big],
 \qquad P(K\ge j)=\gamma^j,\ \ K\le H-1$$
@@ -429,28 +482,46 @@ not a guarantee for it.
   the average weight rises by a factor of 1.65 with no real gain. In random environments a lucky segment
   can look like a good action. The argument is cleanest for (nearly) deterministic dynamics.
 - **Moving weights.** The embedding changes during training. The theory describes each frozen stage.
-- **The rank is a design choice.** The theory accepts any f. It does not say that ρ_traj is the
-  best one; that is for the ablation.
+- **The trajectory weight is a design choice.** The theory accepts any f. It does not say that w̄(τ), or
+  its percentile, is the best one; that is for the ablation.
 - **Not a new principle.** Exponentially weighted BC from a KL constraint is known (REPS, MARWIL, AWR,
   AWAC, IQL), and so is the λ-return. What is ours is where f comes from
-  (weights propagated from few labels, no reward or cost) and the two-constraint form with the
-  trajectory rank.
+  (weights propagated from few labels, no reward or cost) and its two parts, segment and trajectory.
+- **Not TRPO or constrained RL.** TRPO bounds the KL between the old and the new policy; here it is
+  between q and the data, as in REPS. The constraint is on the KL, not on the cost, so it says nothing
+  about safety.
 
 ### 5.6 How to use it in the paper
 
-1. **Section 4.2:** state the two-constraint problem of 5.1, then the loss as its projection (5.2).
+1. **Section 4.2:** state the KL-constrained problem of 5.1, then the loss as its projection (5.2).
 2. **Appendix:** the short proofs, and the random-length identity in place of the informal argument in C.2.
 3. **Experiments:** report Cov(W, -cost) and Cov(W, reward), or the change they imply, per task and for
    LfP, LfN and LfPN. This is the evidence that links the theory to safety.
 
 Draft text for Section 4.2, for `traj_rank`:
 
-> We seek the segment distribution closest to the unlabeled data whose expected preference-weight and
-> expected trajectory rank exceed given levels. The solution reweights each segment by
-> $\exp(w/T)\exp(\alpha\rho)$, where $1/T$ and $\alpha$ are the multipliers of the two constraints.
-> Projecting this distribution onto the policy class gives a weighted behavior cloning objective. The
-> reweighted data has lower expected cost than the original data if and only if the weights are negatively
-> correlated with cost, which we verify empirically.
+> **Policy objective.** Let $p(\tau,\sigma)$ be the distribution of trajectories and their segments in the
+> unlabeled data. We seek a distribution $q$ that puts more mass on preferred segments from preferred
+> trajectories, while staying close to the data:
+> $$\max_q\ \mathbb{E}_{(\tau,\sigma)\sim q}\big[w(\sigma)+\eta\,\bar w(\tau)\big]\quad\text{s.t.}\quad \mathrm{KL}(q\,\|\,p)\le\epsilon,$$
+> where $\bar w(\tau)$ is the average weight of the segments in $\tau$ and $\eta\ge 0$ sets its importance.
+> With $T>0$ the multiplier of the constraint, the solution is
+> $$q^*(\tau,\sigma)\ \propto\ p(\tau,\sigma)\exp\big(w(\sigma)/T\big)\exp\big(\alpha\,\bar w(\tau)\big),\qquad \alpha=\eta/T.$$
+> We fix $T$, which corresponds to an implicit choice of $\epsilon$. In practice, the scale of $\bar w(\tau)$
+> varies across tasks and during training, so we replace it with its percentile, rescaled to $[-1,1]$. This
+> preserves the ordering of trajectories. The problem has the form of KL-constrained policy search, with the
+> reward replaced by the learned preference weights.
+>
+> **Policy extraction.** The distribution $q^*(\tau,\sigma)$ scores a segment together with the trajectory it
+> came from, but only the segment should be imitated, since $w(\sigma)$ does not endorse the rest of $\tau$.
+> We therefore marginalize over trajectories, $q^*(\sigma)=\sum_\tau q^*(\tau,\sigma)$, and minimize
+> $\mathbb{E}_{s_t\sim q^*}[\mathrm{KL}(q^*(\sigma|s_t)\,\|\,p_\pi(\sigma|s_t))]$, where $p_\pi(\sigma|s_t)$ is the
+> distribution of segments generated by $\pi$ from $s_t$. The dynamics do not depend on $\pi$, so this is
+> equivalent to
+> $$\max_\pi\ \mathbb{E}_{(\tau,\sigma)\sim p}\Big[\exp\big(w(\sigma)/T\big)\exp\big(\alpha\,\bar w(\tau)\big)\sum_{j=0}^{H-1}\log\pi(a_{t+j}|s_{t+j})\Big].$$
+> In practice, we discount the sum by $\gamma^j$, which gives more weight to the early steps of each segment.
+> The reweighted data has lower expected cost than the original data if and only if the weights are
+> negatively correlated with cost, which we verify empirically.
 
 Related work, listed from memory, so check each entry before citing: REPS (Peters et al., 2010); MARWIL
 (Wang et al., 2018); TD(λ) (Sutton, 1988); AWR
